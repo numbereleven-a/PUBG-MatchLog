@@ -1,0 +1,53 @@
+[package]
+name = "pubg-matchlog"
+version = "0.9.0"
+edition = "2021"
+license = "GPL-3.0-only"
+repository = "https://github.com/numbereleven-a/PUBG-MatchLog"
+description = "External visual PUBG PC killfeed reader, Duo/Squad team tracker, and JSON match analytics for monitors and VOD recordings"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+libloading = "0.9"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "alternative-backend"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.30"
+wry = "0.47"
+
+[dependencies.windows]
+version = "0.58"
+features = [
+  "Foundation",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+  "Win32_Foundation",
+  "Win32_Networking_WinHttp",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Gdi",
+  "Win32_Security",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_JobObjects",
+  "Win32_System_SystemInformation",
+  "Win32_System_Threading",
+  "Win32_System_Time",
+  "Win32_System_WinRT",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
+]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

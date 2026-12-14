@@ -1,0 +1,5 @@
+# Словарь OCR / OCR dictionary · UTF-8
+# Один ник на строку. Неоднозначные варианты не заменяются.
+# One player per line. Ambiguous matches are left unchanged.
+# PlayerOne
+# [ABC] PlayerTwo = PIayerTwo, PlayerTw0

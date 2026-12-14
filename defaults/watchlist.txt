@@ -1,0 +1,5 @@
+# Оповещения / Killfeed alerts · UTF-8
+# Один ник на строку. Клан и регистр игнорируются. Список дополняет настройки.
+# One name per line. Ignores clan tags and case. Also uses names from Settings.
+# PlayerOne
+# [ABC] PlayerTwo

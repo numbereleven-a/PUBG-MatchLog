@@ -1,0 +1,6 @@
+# Тиммейты / Teammates · UTF-8
+# Только для игроков, уже замеченных в своём отряде. Один ник на строку.
+# Only for players already observed in your squad. One name per line.
+# Для вариантов OCR используйте знак = и запятые / Optional OCR aliases after =
+# PlayerOne
+# [ABC] PlayerTwo = PIayerTwo, PlayerTw0
