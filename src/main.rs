@@ -2123,9 +2123,7 @@ fn worker_loop(
                 match_status: "none".into(),
                 hud_alive: None,
                 hud_killed: None,
-                alive_since_ms: None,
-                alive_count_since_ms: None,
-                squad_attackers: Vec::new(),
+                enemy_evidence: None,
                 own_roster: settings.manual_nicknames(),
                 monitor_paused: false,
                 video: None,
@@ -2145,7 +2143,7 @@ fn worker_loop(
                 settings,
                 events: Vec::new(),
                 teams: Vec::new(),
-                feed_from_id: None,
+                feed_event_ids: None,
                 feed_teams: None,
             };
             run_fatal_error_loop(snap, logger.logs_dir(), &archive_dir, cmd_rx, proxy);
@@ -2179,9 +2177,7 @@ fn worker_loop(
                 match_status: "none".into(),
                 hud_alive: None,
                 hud_killed: None,
-                alive_since_ms: None,
-                alive_count_since_ms: None,
-                squad_attackers: Vec::new(),
+                enemy_evidence: None,
                 own_roster: settings.manual_nicknames(),
                 monitor_paused: false,
                 video: None,
@@ -2201,7 +2197,7 @@ fn worker_loop(
                 settings,
                 events: Vec::new(),
                 teams: Vec::new(),
-                feed_from_id: None,
+                feed_event_ids: None,
                 feed_teams: None,
             };
             run_fatal_error_loop(snap, logger.logs_dir(), &archive_dir, cmd_rx, proxy);
@@ -3441,14 +3437,18 @@ fn worker_loop(
             }
         };
 
-        // Crash-recovery & JSON archive persistence in live modes
-        let capture_tracker = tracker.proposed_match.as_deref().unwrap_or(&tracker);
-        let knock_observed = capture_tracker.events.iter().rev().take(40).any(|event| {
-            event.action == "knock" && event.last_seen_ms == Some(logical_now_ms)
-        });
-        if mode != "video" && (changed || knock_observed) {
-            session_dirty = true;
-            archive_dirty = true;
+        if mode != "video" {
+            session_dirty |= changed;
+            archive_dirty |= changed;
+            // Even an unchanged kill or finish gains badge votes for crash recovery.
+            // Only knocks need their visibility extended in the canonical archive.
+            let capture_tracker = tracker.proposed_match.as_deref().unwrap_or(&tracker);
+            for event in capture_tracker.events.iter().rev().take(40) {
+                if event.last_seen_ms == Some(logical_now_ms) {
+                    session_dirty = true;
+                    archive_dirty |= event.action == "knock";
+                }
+            }
         }
         if mode != "video"
             && session_dirty
@@ -3619,7 +3619,7 @@ mod tests {
             attacker_width_px: 60,
             victim_width_px: 60,
             consensus_verified: false,
-            _row_signature: 0,
+            cached_attack: false,
         }
     }
 

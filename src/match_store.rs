@@ -11,7 +11,7 @@ use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 use crate::settings::AppSettings;
 use crate::tracker::{
-    is_weak_name, name_quality, names_similar, normalize_nick_core, should_upgrade_name,
+    is_cause_only_weapon, is_weak_name, name_quality, names_similar, normalize_nick_core, should_upgrade_name,
     MatchEvent, MatchTracker, TeamCard,
 };
 
@@ -661,8 +661,10 @@ pub fn save_existing_match_record(
     write_match_record(archive_dir, &path, record)
 }
 
-fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent) -> MatchEvent {
+fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent, team_size: usize) -> MatchEvent {
+    // Keep the newer roster attribution. Even unchanged badges can stop being ours.
     let mut out = newer.clone();
+    out.merge_cause(older, team_size);
     if (!out.consensus_locked || is_weak_name(&out.victim_name))
         && should_upgrade_name(&out.victim_name, &older.victim_name)
     {
@@ -684,7 +686,7 @@ fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent) -> MatchEvent {
         out.weapon_name = older.weapon_name.clone();
         out.weapon_icon = older.weapon_icon.clone();
         out.is_wipe_credit = false;
-    } else if out.weapon_icon.is_none() && older.weapon_icon.is_some() {
+    } else if out.weapon_icon.is_none() && out.weapon_name == older.weapon_name {
         out.weapon_icon = older.weapon_icon.clone();
     }
     if out.attacker_width_px == 0 {
@@ -694,12 +696,10 @@ fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent) -> MatchEvent {
         out.victim_width_px = older.victim_width_px;
     }
     out.consensus_locked |= older.consensus_locked;
+    out.seen_with_death |= older.seen_with_death;
     out.headshot |= older.headshot;
-    out.is_own_team |= older.is_own_team;
     out.last_seen_ms = out.last_seen_ms.max(older.last_seen_ms);
-    if out.action == "kill" && older.action == "finish" && (older.weapon_name.is_some() || out.weapon_name.is_none()) {
-        out.action = "finish".to_string();
-    }
+    out.clear_environment_attacker();
     out
 }
 
@@ -750,11 +750,13 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
         let mut events_changed = false;
         for (ni, ev) in newer.events.iter().enumerate() {
             if let Some(oi) = newer_to_older[ni] {
-                let merged_ev = merge_matching_event(&older.events[oi], ev);
+                let merged_ev = merge_matching_event(&older.events[oi], ev, newer.team_size);
                 if merged_ev.attacker_width_px != ev.attacker_width_px
                     || merged_ev.victim_width_px != ev.victim_width_px
                     || merged_ev.consensus_locked != ev.consensus_locked
                     || merged_ev.weapon_name != ev.weapon_name
+                    || merged_ev.confirmed_player_attack != ev.confirmed_player_attack
+                    || merged_ev.seen_with_death != ev.seen_with_death
                     || merged_ev.headshot != ev.headshot
                     || merged_ev.attacker_team != ev.attacker_team
                     || merged_ev.attacker_name != ev.attacker_name
@@ -861,7 +863,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
         base.squad_slots = base.squad_slots.filter(|s| s.iter().any(|x| x.is_some()));
         for (oi, event) in base.events.iter_mut().enumerate() {
             if let Some(ni) = older_to_newer[oi] {
-                *event = merge_matching_event(event, &newer.events[ni]);
+                *event = merge_matching_event(event, &newer.events[ni], newer.team_size);
             }
         }
         let mut delta = newer.clone();
@@ -1101,10 +1103,7 @@ fn is_environmental_cause(name: &str, icon: Option<&str>) -> bool {
             return true;
         }
     }
-    matches!(
-        name,
-        "Bluezone" | "Redzone" | "Blackzone" | "Fall" | "Drown" | "Train" | "Ferry"
-    )
+    is_cause_only_weapon(Some(name))
 }
 
 #[cfg(test)]
@@ -1591,6 +1590,8 @@ mod tests {
                 restored: false,
                 weapon_score: 0.0,
                 weapon_hits: 0,
+                confirmed_player_attack: false,
+                seen_with_death: false,
                 victim_team_votes: Vec::new(),
                 attacker_team_votes: Vec::new(),
                 attacker_team: Some(at_team),
@@ -1671,6 +1672,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(1),
@@ -1736,6 +1739,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(4),
@@ -1820,6 +1825,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(1),
@@ -1903,6 +1910,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(3),
@@ -1927,6 +1936,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(9),
@@ -1970,6 +1981,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(71), // misread badge on teammate kill
@@ -2020,6 +2033,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(1),
@@ -2073,6 +2088,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(3),
@@ -2128,6 +2145,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(4),

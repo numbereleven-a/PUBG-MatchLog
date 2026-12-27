@@ -50,7 +50,7 @@ pub fn preview(frame: &RoiFrame, icons: &IconBank, ocr: &WinOcr,
                 "attacker_team":p.attacker_team, "victim":display(&p.victim_name,Some(p.victim_team)),
                 "victim_team":p.victim_team, "knock":p.action == StatusKind::Knock,
                 "weapon":p.weapon_name, "headshot":p.headshot})
-        }).or_else(|| parser.knock_badges.first().map(|(attacker, victim)| {
+        }).or_else(|| parser.knock_badges.first().map(|(_, attacker, victim)| {
             json!({"attacker_team":attacker, "victim_team":victim, "knock":true})
         }));
         rows.push(json!({"row":slot + 1, "raw":ocr.take_trace(), "result":result}));
@@ -83,7 +83,8 @@ pub struct ParsedRow {
     pub attacker_width_px: u16,
     pub victim_width_px: u16,
     pub consensus_verified: bool,
-    pub _row_signature: u64,
+    // A cached or reconstructed attack can locate a row but cannot verify a kill.
+    pub cached_attack: bool,
 }
 
 const MAX_KILLFEED_ROWS: usize = 8;
@@ -95,6 +96,7 @@ struct SigCacheEntry {
     last_seen_seq: u64,
     samples: u8,
     frozen: bool,
+    weapon_recheck: bool,
     attacker_team_votes: Vec<(u8, u32, Option<[u8; 3]>)>,
     attacker_votes: Vec<(String, u32)>,
     victim_votes: Vec<(String, u32)>,
@@ -107,6 +109,7 @@ impl SigCacheEntry {
             last_seen_seq: frame_seq,
             samples: 1,
             frozen: false,
+            weapon_recheck: false,
             attacker_team_votes: Vec::with_capacity(3),
             attacker_votes: Vec::with_capacity(3),
             victim_votes: Vec::with_capacity(3),
@@ -127,13 +130,21 @@ impl SigCacheEntry {
     }
 
     fn record_sample(&mut self, frame_seq: u64, parsed: &ParsedRow, is_clean: bool) -> ParsedRow {
+        // Forward competing armed reads independently. Caching the first one
+        // here could turn a following zone frame into a second player vote.
+        if self.row.is_cause_only && is_clean && parsed.clean_player_attack() {
+            self.last_seen_seq = frame_seq;
+            return parsed.clone();
+        }
         self.last_seen_seq = frame_seq;
+        let weapon_changed = self.row.weapon_name != parsed.weapon_name;
         let exact_match = is_clean
             && self.row.attacker_team == parsed.attacker_team
             && self.row.victim_name == parsed.victim_name
-            && self.row.attacker_name == parsed.attacker_name;
+            && self.row.attacker_name == parsed.attacker_name
+            && !weapon_changed;
 
-        if let Some(team) = parsed.attacker_team {
+        if let Some(team) = parsed.attacker_team.filter(|_| !self.row.is_cause_only) {
             if let Some((_, count, color)) = self
                 .attacker_team_votes
                 .iter_mut()
@@ -160,14 +171,18 @@ impl SigCacheEntry {
         if !parsed.victim_name.is_empty() && !parsed.victim_name.starts_with("Player#") {
             add_vote(&mut self.victim_votes, &parsed.victim_name);
         }
-        if let Some(ref atk) = parsed.attacker_name {
+        if let Some(atk) = parsed.attacker_name.as_ref().filter(|_| !self.row.is_cause_only) {
             if !atk.is_empty() && !atk.starts_with("Player#") {
                 add_vote(&mut self.attacker_votes, atk);
             }
         }
 
         self.row.victim_color = parsed.victim_color;
-        let allow_cause_only = !parsed.is_cause_only || self.row.attacker_name.is_none();
+        let allow_cause_only = if parsed.is_cause_only {
+            self.row.attacker_name.is_none()
+        } else {
+            !self.row.is_cause_only
+        };
         if parsed.weapon_name.is_some()
             && allow_cause_only
             && (self.row.weapon_name.is_none()
@@ -182,16 +197,20 @@ impl SigCacheEntry {
                 self.row.attacker_team = None;
                 self.row.attacker_name = None;
                 self.row.attacker_color = None;
+                self.row.attacker_width_px = 0;
+                self.row.headshot = false;
                 self.attacker_team_votes.clear();
                 self.attacker_votes.clear();
             }
         }
-        self.row.headshot |= parsed.headshot;
+        if !self.row.is_cause_only && !parsed.is_cause_only {
+            self.row.headshot |= parsed.headshot;
+            if self.row.attacker_width_px == 0 && parsed.attacker_width_px > 0 {
+                self.row.attacker_width_px = parsed.attacker_width_px;
+            }
+        }
         if self.row.victim_width_px == 0 && parsed.victim_width_px > 0 {
             self.row.victim_width_px = parsed.victim_width_px;
-        }
-        if self.row.attacker_width_px == 0 && parsed.attacker_width_px > 0 {
-            self.row.attacker_width_px = parsed.attacker_width_px;
         }
 
         self.samples = self.samples.saturating_add(1);
@@ -213,6 +232,18 @@ impl SigCacheEntry {
         }
 
         let mut out = self.row.clone();
+        out.cached_attack = out.weapon_name != parsed.weapon_name
+            || out.attacker_team != parsed.attacker_team || out.attacker_name != parsed.attacker_name
+            || out.victim_name != parsed.victim_name || out.is_cause_only != parsed.is_cause_only;
+        // Do not freeze on the first good read after a missing or conflicting
+        // weapon. The tracker needs a second real frame to correct a cause.
+        let recheck = self.weapon_recheck;
+        self.weapon_recheck = self.row.weapon_name != parsed.weapon_name;
+        if recheck || weapon_changed {
+            self.frozen = false;
+            self.row.consensus_verified = false;
+            out.consensus_verified = false;
+        }
         out.row_slot = parsed.row_slot;
         out
     }
@@ -256,8 +287,8 @@ pub struct FrameParser {
     kill_map_buf: Vec<f32>,
     knock_map_buf: Vec<f32>,
     neutral_map_buf: Vec<f32>,
-    /// Strong (attacker, victim) team reads, even when the names are illegible.
-    pub knock_badges: Vec<(u8, u8)>,
+    /// (Frame slot, attacker team, victim team), including rows with illegible names.
+    pub knock_badges: Vec<(usize, u8, u8)>,
     pub ocr_calls_total: u64,
     pub ocr_skipped_cached: u64,
 }
@@ -724,13 +755,16 @@ impl FrameParser {
                 && entry.row.action == status.kind
             {
                 entry.last_seen_seq = self.frame_seq;
-                if entry.frozen {
+                // Environmental rows have no attacker identity to verify a
+                // cache hit against. Let a later armed reading challenge them.
+                if entry.frozen && !entry.row.is_cause_only {
                     self.ocr_skipped_cached += 1;
                     let mut copy = entry.row.clone();
                     copy.row_slot = slot;
+                    copy.cached_attack = true;
                     if strong_knock {
                         if let Some(team) = copy.attacker_team {
-                            self.knock_badges.push((team, victim_team));
+                            self.knock_badges.push((slot, team, victim_team));
                         }
                     }
                     return Some(copy);
@@ -1147,7 +1181,7 @@ impl FrameParser {
 
         if strong_knock {
             if let Some(team) = attacker_team {
-                self.knock_badges.push((team, victim_team));
+                self.knock_badges.push((slot, team, victim_team));
             }
         }
         // Require at least a minimally plausible victim name or attacker team to avoid mid-fade garbage
@@ -1180,7 +1214,7 @@ impl FrameParser {
                 victim_name
             },
             action: status.kind,
-            headshot: status.headshot,
+            headshot: status.headshot && !is_cause_only,
             weapon_name: weapon_match.as_ref().map(|m| m.name.clone()),
             weapon_icon: weapon_match.as_ref().map(|m| m.icon_rel_path.clone()),
             weapon_score: weapon_match.as_ref().map(|m| m.score).unwrap_or(0.0),
@@ -1188,7 +1222,7 @@ impl FrameParser {
             attacker_width_px,
             victim_width_px,
             consensus_verified: false,
-            _row_signature: sig,
+            cached_attack: false,
         };
 
         // Multi-frame row consensus: take 2 samples (early-stop & freeze if identical) or 3-sample vote
@@ -2923,7 +2957,7 @@ mod tests {
             attacker_width_px: 64,
             victim_width_px: 58,
             consensus_verified: false,
-            _row_signature: 42,
+            cached_attack: false,
         };
 
         // 1. Two identical clean samples freeze immediately with consensus_verified=true
@@ -3022,7 +3056,7 @@ mod tests {
             attacker_width_px: 60,
             victim_width_px: 60,
             consensus_verified: false,
-            _row_signature: 1,
+            cached_attack: false,
         };
         let mut bluezone = base_pvp.clone();
         bluezone.attacker_team = None;
@@ -3046,6 +3080,37 @@ mod tests {
         assert!(merged2.is_cause_only);
         assert_eq!(merged2.attacker_team, None);
         assert_eq!(merged2.attacker_name, None);
+        let later = entry2.record_sample(3, &base_pvp, false);
+        assert!(later.is_cause_only);
+        assert_eq!(later.attacker_team, None);
+        assert_eq!(later.attacker_name, None);
+        assert_eq!(later.attacker_width_px, 0);
+
+        let mut initial_zone = SigCacheEntry::from_sample(1, &bluezone);
+        let corrected = initial_zone.record_sample(2, &base_pvp, true);
+        assert!(!corrected.is_cause_only);
+        assert_eq!(corrected.attacker_team, Some(12));
+        assert!(initial_zone.record_sample(3, &bluezone, true).is_cause_only);
+
+        // The second sample has the same names but no weapon. The displayed
+        // consensus may remember M416, but it cannot overturn a saved zone.
+        let mut cache = SigCacheEntry::from_sample(1, &base_pvp);
+        let mut missing = base_pvp.clone();
+        missing.weapon_name = None;
+        let cached = cache.record_sample(2, &missing, true);
+        assert!(!cache.frozen);
+        let mut t = crate::tracker::MatchTracker::new(2);
+        for at in [1000, 1250] {
+            t.ingest_frame(std::slice::from_ref(&bluezone), at);
+        }
+        t.ingest_frame(std::slice::from_ref(&base_pvp), 1500);
+        t.ingest_frame(&[cached], 1750);
+        assert_eq!(t.events[0].weapon_name.as_deref(), Some("Bluezone"));
+        t.ingest_frame(&[cache.record_sample(3, &base_pvp, true)], 2000);
+        assert!(!cache.frozen);
+        t.ingest_frame(&[cache.record_sample(4, &base_pvp, true)], 2250);
+        assert!(cache.frozen);
+        assert_eq!(t.events[0].attacker_team, Some(12));
 
         // Uniform bright sky strip must not trigger a weapon match
         let assets = crate::icons::resolve_assets_dir().unwrap();

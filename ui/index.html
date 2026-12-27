@@ -2943,6 +2943,9 @@
       const tagA = a?.match(/^\[([a-z0-9]{2,5})\]/i)?.[1];
       const tagB = b?.match(/^\[([a-z0-9]{2,5})\]/i)?.[1];
       if (tagA && tagB && tagA.toLowerCase() !== tagB.toLowerCase()) return false;
+      const digitsA = exactNickKey(a).match(/^([a-z0-9_-]*[a-z_-])(\d+)$/);
+      const digitsB = exactNickKey(b).match(/^([a-z0-9_-]*[a-z_-])(\d+)$/);
+      if (digitsA && digitsB && digitsA[1] === digitsB[1] && digitsA[2] !== digitsB[2]) return false;
       const ka = nickCoreKey(a);
       const kb = nickCoreKey(b);
       if (!ka || !kb || ka.length < 3 || kb.length < 3) return false;
@@ -3574,100 +3577,85 @@
       }
     }
 
+    function feedEvents(data) {
+      const events = data.events || [];
+      if (data.feed_event_ids == null) return events;
+      const visible = new Set(data.feed_event_ids);
+      return events.filter(e => visible.has(e.id));
+    }
+
     // Work on a view of canonical slots. Leave the event history and archive untouched.
     function estimateEnemies(data) {
       const teams = [...(data.teams || [])];
-      const mine = teams.find(t => t.is_mine);
-      const own = mine?.players.filter(p => p.status !== 'dead' && !p.name.startsWith('Player#')).length;
-      const cap = own == null || data.hud_alive == null ? null : Math.max(0, data.hud_alive - own);
-      const result = {teams, feed: data.feed_teams || teams, cap, seen: null};
-      if (cap == null || own > data.hud_alive) return result;
-
-      const since = data.alive_count_since_ms ?? data.alive_since_ms;
-      // Match the tracker’s badge plausibility limits. A suspect card can
-      // still be inspected, but cannot account for another opponent.
-      const maxBadge = data.team_size === 2 ? 60 : data.team_size === 4 ? 35 : 100;
-      const plausible = id => id > 0 && id <= maxBadge;
-      const attackers = new Set(since == null ? [] : (data.squad_attackers || []).filter(plausible));
+      const cap = data.enemy_evidence?.cap ?? null;
       const feed = data.feed_teams ? [...data.feed_teams] : teams;
-      for (const id of attackers) {
-        const card = teams.find(t => t.id === id);
-        if (card?.is_mine || card?.category === 'wiped') {
-          attackers.delete(id);
+      const result = {teams, feed, cap, seen: null};
+      if (cap == null) return result;
+
+      // The tracker owns OCR confidence, log visibility and time windows.
+      // Resolve names after dictionary correction using the same events as the log.
+      const readings = data.enemy_evidence.sightings;
+      const byId = new Map(feedEvents(data).map(e => [e.id, e]));
+      const key = (id, name) => `${id}/${name}`;
+      const cards = new Map(teams.map(t => [t.id, t]));
+      const named = new Set(), attackers = new Map(), activity = new Map();
+      for (const {team, event_id, victim, at_ms} of readings || []) {
+        const card = cards.get(team);
+        if (card?.category === 'wiped') continue;
+        activity.set(team, Math.max(activity.get(team) ?? 0, at_ms));
+        if (event_id == null) {
+          attackers.set(team, at_ms);
           continue;
         }
-        // A knock may be the first sighting of this team. Keep the card local to this view.
-        const empty = {id, players: [], total_kills: 0, last_activity_ms: since, knocked_count: 0,
-          unknown_slots: data.team_size, estimated_alive: data.team_size, category: 'alive'};
-        if (!card) teams.push(empty);
-        if (!feed.some(t => t.id === id)) feed.push(empty);
+        const event = byId.get(event_id);
+        const name = victim ? event?.victim_name : event?.attacker_name;
+        if (name && card?.players.some(p => p.name === name && p.status !== 'dead')) named.add(key(team, name));
       }
-      const candidates = teams.reduce((n, t) => n + (t.is_mine ? 0 : t.estimated_alive), 0);
-      if (!attackers.size && candidates <= cap && cap !== 1) return result;
-
-      const active = new Map();
-      const key = (id, name) => `${id}/${name}`;
-      let lastEnemyDeath = data.alive_since_ms;
-      const knocksOnUs = new Map();
-      for (const e of data.alive_since_ms == null ? [] : (data.events || [])) {
-        if (e.at_ms < data.alive_since_ms) continue;
-        if (e.action !== 'knock' && e.victim_team !== mine.id) {
-          lastEnemyDeath = Math.max(lastEnemyDeath, e.at_ms);
-        }
-        if (e.is_wipe_credit) continue;
-        if (e.attacker_team != null && e.attacker_name) active.set(key(e.attacker_team, e.attacker_name), e.at_ms);
-        if (e.action === 'knock' && e.victim_team === mine.id && e.attacker_name) {
-          knocksOnUs.set(key(e.attacker_team, e.attacker_name), e.at_ms);
-        }
-        if (e.action === 'knock') active.set(key(e.victim_team, e.victim_name), e.at_ms);
-      }
-      // A badge proves at least one opponent on that team, never an extra teammate.
-      function sightings(start, keepOwnKnocks = false) {
-        const named = new Set();
-        const anonymous = new Set(attackers);
-        for (const t of teams) {
-          if (t.is_mine || !plausible(t.id) || t.category === 'wiped') continue;
-          for (const p of t.players) {
-            const k = key(t.id, p.name);
-            const seen = active.get(k) >= start || (keepOwnKnocks && knocksOnUs.get(k) >= lastEnemyDeath);
-            if (p.status !== 'dead' && !p.name.startsWith('Player#') && seen) {
-              named.add(k);
-              anonymous.delete(t.id);
-            }
+      const count = named.size + attackers.size;
+      const reliable = readings != null && count === readings.length && count <= cap;
+      if (reliable && activity.size) {
+        for (const list of feed === teams ? [teams] : [teams, feed]) {
+          for (const [i, t] of list.entries()) {
+            const at = activity.get(t.id);
+            if (at > t.last_activity_ms) list[i] = {...t, last_activity_ms: at};
           }
         }
-        return {named, anonymous, count: named.size + anonymous.size};
       }
-      // With one enemy left, earlier activity alone cannot identify them.
-      // A knock on our squad remains evidence if only our own player died.
-      let evidence = cap === 1 ? sightings(since, true) : sightings(data.alive_since_ms);
-      // Explained deaths normally preserve sightings. A smaller HUD count can
-      // expose stale reads. Prefer evidence from the current count in that case.
-      if (cap !== 1 && since != null && since !== data.alive_since_ms && (evidence.count > cap || attackers.size)) {
-        const current = sightings(since);
-        if (evidence.count > cap || current.count === cap) evidence = current;
+      for (const [id, at] of attackers) {
+        // Only a new team needs a temporary card. Existing cards keep their
+        // normal status until the grid exceeds the number of available slots.
+        const empty = {id, is_mine: false, players: [], total_kills: 0, last_activity_ms: at, knocked_count: 0,
+          unknown_slots: 1, estimated_alive: 1, category: data.team_size === 1 ? 'alive' : 'mixed',
+          confirmed_unknown_alive: true};
+        if (!cards.has(id)) teams.push(empty);
+        if (feed !== teams && !feed.some(t => t.id === id)) {
+          // A badge can bring a team back before its first scored row since Reset Log.
+          const previous = cards.get(id);
+          feed.push(previous ? {...previous, total_kills: 0, last_activity_ms: at,
+            players: previous.players.map(p => ({...p, kills: 0, knocks: 0, weapon: null}))} : empty);
+        }
       }
-      const {count} = evidence;
-      const reliable = data.alive_since_ms != null && count <= cap;
-      const named = reliable ? evidence.named : new Set();
-      const anonymous = reliable ? evidence.anonymous : new Set();
+      const candidates = teams.reduce((n, t) => n + (t.is_mine ? 0 : t.estimated_alive), 0);
+      // The final opponent still needs positive identification, even if
+      // only one tentative player was recorded during the match.
+      if (candidates <= cap && cap !== 1) return result;
       const full = reliable && count === cap;
       const project = t => {
         if (t.is_mine || t.category === 'wiped') return t;
-        const teamOnly = anonymous.has(t.id);
-        const players = t.players.map(p => p.status === 'dead' || named.has(key(t.id, p.name))
-          ? p : {...p, status: full && !teamOnly ? 'excluded' : 'uncertain'});
-        const known = players.filter(p => !['dead', 'excluded', 'uncertain'].includes(p.status));
+        const teamOnly = reliable && attackers.has(t.id);
+        const players = t.players.map(p => p.status === 'dead' || (reliable && named.has(key(t.id, p.name)))
+          ? p : {...p, estimate: full && !teamOnly ? 'excluded' : 'uncertain'});
+        const known = players.filter(p => p.status !== 'dead' && !p.estimate);
         if (teamOnly) {
-          return {...t, players, estimated_alive: 1, knocked_count: 0, confirmed_unknown_alive: !players.length,
+          return {...t, players, estimated_alive: 1,
+            confirmed_unknown_alive: t.unknown_slots > 0 && players.every(p => p.status === 'dead'),
             unknown_slots: Math.min(t.unknown_slots, 1),
-            category: !full ? 'mixed' : data.team_size === 1 ? 'alive' : 'partial'};
+            category: data.team_size === 1 ? 'alive' : full || t.dead_count === data.team_size - 1 ? 'partial' : 'mixed'};
         }
         if (known.length === t.estimated_alive) return t;
         const category = !known.length ? (full ? 'excluded' : 'uncertain') : full ? 'partial' : 'mixed';
         return {...t, players, category, estimated_alive: known.length,
-          unknown_slots: full ? 0 : t.unknown_slots, confirmed_unknown_alive: false,
-          knocked_count: known.filter(p => p.status === 'knocked').length};
+          unknown_slots: full ? 0 : t.unknown_slots, confirmed_unknown_alive: false};
       };
       result.seen = reliable ? count : null;
       result.teams = teams.map(project);
@@ -3857,7 +3845,7 @@
       document.getElementById('kpiPartial').textContent = teams.filter(t => t.category === 'partial').length;
       document.getElementById('kpiWiped').textContent = teams.filter(t => t.category === 'wiped').length;
       document.getElementById('kpiKnocksTotal').textContent = (snap.events || []).filter(e => e.action === 'knock').length;
-      document.getElementById('kpiKnocked').textContent = teams.reduce((s, t) => s + t.knocked_count, 0);
+      document.getElementById('kpiKnocked').textContent = snap.teams.reduce((s, t) => s + t.knocked_count, 0);
 
       if (ui.activeTab === 'match') {
         renderPinnedBar();
@@ -4078,10 +4066,11 @@
     }
 
     function renderEventRowHtml(ev, fmt, myId, interactive, colors) {
-      const isMyAtk = myId && ev.attacker_team === myId;
+      const isMyAtk = ev.attacker_team === (myId ?? 0);
       const isMyRow = ev.is_own_team || isMyAtk || (myId && ev.victim_team === myId);
       const atkPinned = interactive && ev.attacker_name ? isNickPinned(ev.attacker_name) : false;
-      const vicPinned = interactive ? isNickPinned(ev.victim_name) : false;
+      const vicUnknown = ev.action === 'knock' && ev.victim_name.startsWith('Player#');
+      const vicPinned = interactive && !vicUnknown && isNickPinned(ev.victim_name);
       const isPinnedRow = interactive && (atkPinned || vicPinned
         || (ev.attacker_team && ui.pinnedTeams.has(ev.attacker_team))
         || ui.pinnedTeams.has(ev.victim_team));
@@ -4094,11 +4083,11 @@
         : '';
       const isPvpWeapon = weaponIcon.startsWith('weapons/');
       const showAttacker = hasAtk || !!ev.attacker_name || isPvpWeapon;
-      const atkText = ev.attacker_name || (hasAtk ? '#' + ev.attacker_team : '???');
+      const atkText = ev.attacker_name || (ev.action === 'knock' ? '?' : hasAtk ? '#' + ev.attacker_team : '???');
       const atkHtml = hasAtk || ev.attacker_name
-        ? `${badgeHtml(ev.attacker_team, isMyAtk, interactive, colors)} <span class="log-nick ${isMyAtk ? 'own-name' : 'atk-name'} ${atkPinned ? 'is-pinned' : ''}" ${interactive ? `data-pin-nick="${esc(ev.attacker_name || '')}" onclick="togglePinNick(this.dataset.pinNick)" title="${pinTip}"` : ''}>${atkPinned ? '📌 ' : ''}${esc(atkText)}</span>`
+        ? `${badgeHtml(ev.attacker_team, isMyAtk, interactive, colors)} <span class="log-nick ${isMyAtk ? 'own-name' : 'atk-name'} ${atkPinned ? 'is-pinned' : ''}" ${interactive && ev.attacker_name ? `data-pin-nick="${esc(ev.attacker_name)}" onclick="togglePinNick(this.dataset.pinNick)" title="${pinTip}"` : ''}>${atkPinned ? '📌 ' : ''}${esc(atkText)}</span>`
         : (isPvpWeapon ? '<span class="log-nick" style="color:var(--muted)">???</span>' : '');
-      const vicHtml = `${badgeHtml(ev.victim_team, myId && ev.victim_team === myId, interactive, colors)} <span class="log-nick vic-name ${vicPinned ? 'is-pinned' : ''}" ${interactive ? `data-pin-nick="${esc(ev.victim_name)}" onclick="togglePinNick(this.dataset.pinNick)" title="${pinTip}"` : ''}>${vicPinned ? '📌 ' : ''}${esc(ev.victim_name)}</span>`;
+      const vicHtml = `${badgeHtml(ev.victim_team, ev.victim_team === (myId ?? 0), interactive, colors)} <span class="log-nick vic-name ${vicPinned ? 'is-pinned' : ''}" ${interactive && !vicUnknown ? `data-pin-nick="${esc(ev.victim_name)}" onclick="togglePinNick(this.dataset.pinNick)" title="${pinTip}"` : ''}>${vicPinned ? '📌 ' : ''}${vicUnknown ? '?' : esc(ev.victim_name)}</span>`;
 
       let mid = '';
       if (fmt === 'icons') {
@@ -4149,8 +4138,7 @@
       const myNick = snap.my_nick || '';
       const fmt = (snap.settings && snap.settings.format) || 'text';
 
-      const filtered = (snap.events || []).filter(ev => {
-        if (ev.id < (snap.feed_from_id || 0)) return false;
+      const filtered = feedEvents(snap).filter(ev => {
         if (ui.selectedTeam !== null && ev.attacker_team !== ui.selectedTeam && ev.victim_team !== ui.selectedTeam) return false;
         if (ui.logFilter === 'me') {
           if (!myNick) return false;
@@ -4218,11 +4206,11 @@
       // Keep pins first, then confirmed opponents, then possible
       // survivors with names, then teams with only unknown slots.
       const rank = t => t.category === 'uncertain'
-        ? (t.players.some(p => p.status === 'uncertain' && !p.name.startsWith('Player#')) ? 1 : 2)
+        ? (t.players.some(p => p.estimate === 'uncertain' && !p.name.startsWith('Player#')) ? 1 : 2)
         : (t.category === 'wiped' || t.category === 'excluded') ? 3 : 0;
       list.sort((a, b) => {
-        const aMineTop = a.is_mine && pinMyTop;
-        const bMineTop = b.is_mine && pinMyTop;
+        const aMineTop = pinMyTop && !!a.is_mine;
+        const bMineTop = pinMyTop && !!b.is_mine;
         if (aMineTop !== bMineTop) return aMineTop ? -1 : 1;
         const aPin = isTeamManuallyPinned(a);
         const bPin = isTeamManuallyPinned(b);
@@ -4286,10 +4274,7 @@
           let dotCol = 'var(--success)';
           let extra = '';
           let cls = 'pname';
-          if (p.status === 'uncertain' || p.status === 'excluded') {
-            dotCol = 'var(--muted)';
-            extra = `<span title="${esc(tr('estimateHint'))}" style="color:var(--muted)">${p.status === 'excluded' ? '×' : '?'}</span>`;
-          } else if (p.status === 'knocked') {
+          if (p.status === 'knocked') {
             dotCol = 'var(--warning)';
             const sec = (typeof p.knocked_secs === 'number' && p.knocked_secs > 0) ? ` ${p.knocked_secs}s` : '';
             extra = `<span class="knock-tag">${tr('knockWord')}${sec}</span>`;
@@ -4299,6 +4284,10 @@
           } else if (p.status === 'recalled') {
             dotCol = 'var(--primary)';
             extra = `<span class="chip-tag">${tr('chipTag')}</span>`;
+          }
+          if (p.estimate) {
+            if (p.status === 'alive') dotCol = 'var(--muted)';
+            extra += `<span title="${esc(tr('estimateHint'))}" style="color:var(--muted)">${p.estimate === 'excluded' ? '×' : '?'}</span>`;
           }
           const kHtml = p.kills > 0 ? `<span class="kbadge">${p.kills}K</span>` : '';
           const wHtml = p.weapon ? `<span class="wtag ${CRATE_WEAPONS.has(p.weapon) ? 'crate' : ''}" title="${esc(p.weapon)}">${esc(p.weapon)}</span>` : '';

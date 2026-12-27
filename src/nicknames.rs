@@ -6,7 +6,8 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::tracker::{
-    normalize_nick_core, ocr_weighted_distance, strip_clan_prefix, MatchEvent, TeamCard,
+    distinct_clean_trailing_digits, normalize_nick_core, ocr_weighted_distance, strip_clan_prefix,
+    MatchEvent, TeamCard,
 };
 
 pub const AUTO_FILE: &str = "nicknames.auto.json";
@@ -272,6 +273,7 @@ impl Index {
             Some((d, _)) if d > max_d => Lookup::Missing,
             Some((0, _)) if second_d == 0 => Lookup::Ambiguous,
             Some((d, _)) if d > 0 && second_d <= d + 1 => Lookup::Ambiguous,
+            Some((_, name)) if distinct_clean_trailing_digits(raw, name) => Lookup::Missing,
             Some((_, name)) => Lookup::Unique(name),
             None => Lookup::Missing,
         }
@@ -730,6 +732,7 @@ mod tests {
         );
         // Out-of-vocabulary stranger must NOT be rewritten
         assert_eq!(lists.corrected("RandomStranger99", false, true), None);
+        assert_eq!(lists.corrected("Sflrvo13", false, true), None);
         // Ambiguous close pair (AlphaOne vs AlphaEne: 'c' is OCR-compat with both 'o' and 'e')
         assert_eq!(lists.corrected("AlphaCne", false, true), None);
     }
@@ -791,6 +794,8 @@ mod tests {
             restored: false,
             weapon_score: 0.0,
             weapon_hits: 0,
+            confirmed_player_attack: false,
+            seen_with_death: false,
             victim_team_votes: Vec::new(),
             attacker_team_votes: Vec::new(),
             attacker_team: Some(5),
