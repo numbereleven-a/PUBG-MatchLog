@@ -4,6 +4,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Networking::WinHttp::*;
@@ -89,9 +90,13 @@ fn request(conn: &Handle, path: &str, key: Option<&str>, cancelled: &AtomicBool)
             _ => return Err("apiNetwork"),
         }
         let mut buf = [0u8; 16384];
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("apiCancelled");
+            }
+            if Instant::now() >= deadline {
+                return Err("apiNetwork");
             }
             let mut n = 0;
             WinHttpReadData(req.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).map_err(network)?;
@@ -355,6 +360,15 @@ fn history(
     })?;
     unsafe {
         WinHttpSetTimeouts(session.0, 5000, 5000, 8000, 12000).map_err(|_| "apiNetwork")?;
+        // Enforce TLS 1.2+ explicitly instead of relying on OS registry defaults.
+        let tls12_13 =
+            (WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3).to_ne_bytes();
+        if WinHttpSetOption(Some(session.0), WINHTTP_OPTION_SECURE_PROTOCOLS, Some(&tls12_13))
+            .is_err()
+        {
+            let tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2.to_ne_bytes();
+            let _ = WinHttpSetOption(Some(session.0), WINHTTP_OPTION_SECURE_PROTOCOLS, Some(&tls12));
+        }
     }
     let conn = Handle::new(unsafe { WinHttpConnect(session.0, w!("api.pubg.com"), 443, 0) })?;
     let player = request(
@@ -392,7 +406,7 @@ fn load_matches(
     let mut succeeded = 0usize;
     let mut skipped = 0usize;
     let mut consecutive_network_errs = 0usize;
-    let mut failure = "apiInvalid";
+    let mut failure = "apiMissing";
     for (i, id) in ids.iter().enumerate() {
         if cancelled.load(Ordering::Relaxed) {
             return Err("apiCancelled");
@@ -409,11 +423,15 @@ fn load_matches(
             Err(e @ ("apiAuth" | "apiLimit" | "apiCancelled")) => return Err(e),
             Err(e) => {
                 skipped += 1;
-                failure = e;
+                // A stale match cannot mask a failed download earlier in the batch.
+                if e != "apiMissing" {
+                    failure = e;
+                }
                 if e == "apiNetwork" {
                     consecutive_network_errs += 1;
-                    if consecutive_network_errs >= 3 && succeeded == 0 {
-                        return Err(e);
+                    if consecutive_network_errs >= 3 {
+                        skipped += ids.len().saturating_sub(i + 1);
+                        break;
                     }
                 } else {
                     consecutive_network_errs = 0;
@@ -424,7 +442,7 @@ fn load_matches(
     if cancelled.load(Ordering::Relaxed) {
         return Err("apiCancelled");
     }
-    if succeeded == 0 && processed.is_empty() && skipped > 0 {
+    if succeeded == 0 && skipped > 0 && (processed.is_empty() || failure != "apiMissing") {
         return Err(failure);
     }
     progress(ids.len(), ids.len());
@@ -617,5 +635,50 @@ mod tests {
         assert_eq!(res.games.len(), 0);
         assert_eq!(res.skipped, 1);
         assert!(res.processed.contains("valid-known"));
+
+        for order in [["offline", "expired"], ["expired", "offline"]] {
+            let ids = ["valid-known"].into_iter().chain(order).map(String::from).collect();
+            let res = load_matches(ids, &known, 1_000, &cancelled, |_, _| {}, |id| {
+                Err(if id == "offline" { "apiNetwork" } else { "apiMissing" })
+            });
+            assert_eq!(res.err(), Some("apiNetwork"));
+        }
+    }
+
+    #[test]
+    fn load_matches_trips_circuit_breaker_and_reports_incremental_network_failure() {
+        let data = json!({
+            "data":{"attributes":{"createdAt":"2026-01-01T00:00:00.000Z"}},
+            "included":[{"type":"participant","attributes":{"stats":{"name":"TestFox","playerId":"account.synthetic"}}}]
+        });
+        let game_time = 1_767_225_600;
+        let cancelled = AtomicBool::new(false);
+
+        // 1) After 1 success followed by 3 consecutive network errors, circuit breaker stops before 5th fetch
+        let mut calls = 0usize;
+        let ids: Vec<String> = ["ok1", "e1", "e2", "e3", "never"].into_iter().map(String::from).collect();
+        let res = load_matches(ids, &HashSet::new(), game_time, &cancelled, |_, _| {}, |id| {
+            calls += 1;
+            if id == "ok1" { Ok(data.clone()) } else { Err("apiNetwork") }
+        })
+        .unwrap();
+        assert_eq!(calls, 4);
+        assert_eq!(res.games.len(), 1);
+        assert_eq!(res.skipped, 4);
+
+        // 2) Incremental sync with known matches must still surface non-404 network error
+        let known: HashSet<String> = ["old-ok".to_string()].into_iter().collect();
+        let err = match load_matches(
+            vec!["old-ok".into(), "new-1".into()],
+            &known,
+            game_time,
+            &cancelled,
+            |_, _| {},
+            |_| Err("apiNetwork"),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("expected incremental network error to be returned"),
+        };
+        assert_eq!(err, "apiNetwork");
     }
 }

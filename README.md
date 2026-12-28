@@ -1,6 +1,6 @@
 # PUBG-MatchLog
 
-**English** · **Русский:** [README.ru.md](README.ru.md)
+**English** · [**Русский**](README.ru.md)
 
 A portable Windows utility (Rust + WebView2) — an external visual reader and match analyzer for the **PUBG: Battlegrounds (PC)** graphical killfeed captured from a selected monitor or local video recordings. Displays a scrollable **Match Log**, **Enemies Alive** counter, **Team Cards (Solo / Duo / Squad)**, and **local JSON match analytics**.
 

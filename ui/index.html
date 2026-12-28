@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.github.com; base-uri 'none'; object-src 'none'; frame-ancestors 'none'" />
   <title>PUBG-MatchLog</title>
   <style>
     :root {
@@ -3269,6 +3270,10 @@
       return parts.join('+');
     }
 
+    window.addEventListener('blur', () => {
+      if (ui.recordingHotkeyField) cancelHotkeyRecord();
+    });
+
     window.addEventListener('keydown', (ev) => {
       if (ui.recordingHotkeyField) {
         ev.preventDefault();
@@ -3450,6 +3455,7 @@
       const localTeamSize = snap.team_size;
       const prevArchiveDir = snap.archive_dir_resolved || '';
       const incomingRev = (data && typeof data.settings_rev === 'number') ? data.settings_rev : 0;
+      if (incomingRev > ui.settingsRev) ui.settingsRev = incomingRev;
       const matchSwitched = (snap.match_id && snap.match_id !== data.match_id)
         || snap.video?.file !== data.video?.file
         || ((snap.events?.length || 0) > 0 && !(data.events?.length));
@@ -3566,7 +3572,7 @@
           + `</span>`;
       }
       slotEl.innerHTML = html;
-      if (pendingAction && pendingAction.action) {
+      if (pendingAction && pendingAction.action && pendingAction.button && !pendingAction.button.isConnected) {
         const rebind = Array.from(slotEl.querySelectorAll('button[data-confirm-action]'))
           .find(b => b.dataset.confirmAction === pendingAction.action);
         if (rebind) {
@@ -3592,27 +3598,17 @@
       const result = {teams, feed, cap, seen: null};
       if (cap == null) return result;
 
-      // The tracker owns OCR confidence, log visibility and time windows.
-      // Resolve names after dictionary correction using the same events as the log.
-      const readings = data.enemy_evidence.sightings;
-      const byId = new Map(feedEvents(data).map(e => [e.id, e]));
-      const key = (id, name) => `${id}/${name}`;
+      // Rust resolves visibility, observation windows and conflicting sightings.
+      // Slot indices survive dictionary corrections and Reset Log score changes.
+      const {sightings, confirmed_count: count} = data.enemy_evidence;
+      const reliable = count != null;
       const cards = new Map(teams.map(t => [t.id, t]));
       const named = new Set(), attackers = new Map(), activity = new Map();
-      for (const {team, event_id, victim, at_ms} of readings || []) {
-        const card = cards.get(team);
-        if (card?.category === 'wiped') continue;
+      for (const {team, slot, at_ms} of sightings || []) {
         activity.set(team, Math.max(activity.get(team) ?? 0, at_ms));
-        if (event_id == null) {
-          attackers.set(team, at_ms);
-          continue;
-        }
-        const event = byId.get(event_id);
-        const name = victim ? event?.victim_name : event?.attacker_name;
-        if (name && card?.players.some(p => p.name === name && p.status !== 'dead')) named.add(key(team, name));
+        if (slot == null) attackers.set(team, at_ms);
+        else named.add(`${team}/${slot}`);
       }
-      const count = named.size + attackers.size;
-      const reliable = readings != null && count === readings.length && count <= cap;
       if (reliable && activity.size) {
         for (const list of feed === teams ? [teams] : [teams, feed]) {
           for (const [i, t] of list.entries()) {
@@ -3621,12 +3617,14 @@
           }
         }
       }
+      // A conflict prevents exclusion, but every observed badge remains a candidate.
       for (const [id, at] of attackers) {
         // Only a new team needs a temporary card. Existing cards keep their
         // normal status until the grid exceeds the number of available slots.
         const empty = {id, is_mine: false, players: [], total_kills: 0, last_activity_ms: at, knocked_count: 0,
-          unknown_slots: 1, estimated_alive: 1, category: data.team_size === 1 ? 'alive' : 'mixed',
-          confirmed_unknown_alive: true};
+          unknown_slots: 1, estimated_alive: 1, dead_count: 0,
+          category: !reliable ? 'uncertain' : data.team_size === 1 ? 'alive' : 'mixed',
+          confirmed_unknown_alive: reliable};
         if (!cards.has(id)) teams.push(empty);
         if (feed !== teams && !feed.some(t => t.id === id)) {
           // A badge can bring a team back before its first scored row since Reset Log.
@@ -3638,12 +3636,12 @@
       const candidates = teams.reduce((n, t) => n + (t.is_mine ? 0 : t.estimated_alive), 0);
       // The final opponent still needs positive identification, even if
       // only one tentative player was recorded during the match.
-      if (candidates <= cap && cap !== 1) return result;
+      if (reliable && candidates <= cap && cap !== 1) return result;
       const full = reliable && count === cap;
       const project = t => {
         if (t.is_mine || t.category === 'wiped') return t;
         const teamOnly = reliable && attackers.has(t.id);
-        const players = t.players.map(p => p.status === 'dead' || (reliable && named.has(key(t.id, p.name)))
+        const players = t.players.map((p, i) => p.status === 'dead' || (reliable && named.has(`${t.id}/${i}`))
           ? p : {...p, estimate: full && !teamOnly ? 'excluded' : 'uncertain'});
         const known = players.filter(p => p.status !== 'dead' && !p.estimate);
         if (teamOnly) {
@@ -3842,7 +3840,7 @@
 
       document.getElementById('kpiTotal').textContent = teams.length;
       document.getElementById('kpiFull').textContent = teams.filter(t => t.category === 'alive').length;
-      document.getElementById('kpiPartial').textContent = teams.filter(t => t.category === 'partial').length;
+      document.getElementById('kpiPartial').textContent = teams.filter(t => t.category === 'partial' || (t.category === 'mixed' && t.dead_count > 0)).length;
       document.getElementById('kpiWiped').textContent = teams.filter(t => t.category === 'wiped').length;
       document.getElementById('kpiKnocksTotal').textContent = (snap.events || []).filter(e => e.action === 'knock').length;
       document.getElementById('kpiKnocked').textContent = snap.teams.reduce((s, t) => s + t.knocked_count, 0);
@@ -4193,7 +4191,7 @@
         if (!q && !pinned && !ui.showExcluded && t.category === 'excluded') return false;
         // A new ALIVE observation window can leave every opponent uncertain.
         if (ui.teamFilter === 'alive' && (t.category === 'wiped' || t.category === 'excluded')) return false;
-        if (ui.teamFilter === 'partial' && t.category !== 'partial') return false;
+        if (ui.teamFilter === 'partial' && !(t.category === 'partial' || (t.category === 'mixed' && t.dead_count > 0))) return false;
         if (ui.teamFilter === 'wiped' && t.category !== 'wiped') return false;
         if (q) {
           const hay = `#${t.id} ${t.id} ${t.players.map(p => `${p.name} ${p.weapon || ''}`).join(' ')}`.toLowerCase();

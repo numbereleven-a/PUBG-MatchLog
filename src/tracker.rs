@@ -49,12 +49,30 @@ pub struct MatchEvent {
     pub is_wipe_credit: bool,
 }
 
+// Only independent, readable attacks can overturn a recorded environmental
+// cause. The same requirements apply to live rows and persisted events.
+fn player_attack_fields(team: Option<u8>, name: Option<&str>, weapon: Option<&str>, victim: &str) -> bool {
+    team.is_some() && weapon.is_some() && !is_cause_only_weapon(weapon)
+        && !is_phantom_cause_attacker(name) && name.is_some_and(|s| count_bad_chars(s) == 0)
+        && !is_weak_name(victim) && count_bad_chars(victim) == 0
+}
+
 impl MatchEvent {
+    // Confirmation belongs to one attack, not to the row ID by itself.
+    pub(crate) fn confirmed_by(&self, source: &Self) -> bool {
+        source.confirmed_player_attack
+            && self.attacker_team == source.attacker_team
+            && self.attacker_name == source.attacker_name
+            && self.weapon_name == source.weapon_name
+            && self.victim_team == source.victim_team
+            && !is_cause_only_weapon(self.weapon_name.as_deref())
+    }
+
     fn can_correct_cause(&self, cause: &Self, team_size: usize) -> bool {
         self.confirmed_player_attack && self.last_seen() >= cause.last_seen()
-            && self.weapon_name.is_some() && !is_cause_only_weapon(self.weapon_name.as_deref())
+            && player_attack_fields(self.attacker_team, self.attacker_name.as_deref(),
+                self.weapon_name.as_deref(), &self.victim_name)
             && self.attacker_team.is_some_and(|id| !implausible_badge(id, team_size))
-            && !is_phantom_cause_attacker(self.attacker_name.as_deref())
             && self.victim_team == cause.victim_team && names_similar(&self.victim_name, &cause.victim_name)
     }
 
@@ -173,9 +191,9 @@ impl MatchEvent {
         let separate = self.last_seen() < live.at_ms || live.last_seen() < self.at_ms;
         let combine = |a: u32, b: u32| if separate { a.saturating_add(b) } else { a.max(b) };
         if !live.victim_team_votes.is_empty() {
-            if separate {
-                self.seed_victim_votes(team_size);
-            }
+            // Always seed when empty (e.g. canonical archive events have cleared votes) so a single
+            // noisy live vote cannot overwrite a saved plausible badge on overlapping checkpoints.
+            self.seed_victim_votes(team_size);
             for &(team, weight, clean) in &live.victim_team_votes {
                 if let Some(v) = self.victim_team_votes.iter_mut().find(|v| v.0 == team) {
                     v.1 = combine(v.1, weight);
@@ -184,7 +202,7 @@ impl MatchEvent {
                     self.victim_team_votes.push((team, weight, clean));
                 }
             }
-            self.victim_team = best_voted_team(&self.victim_team_votes, self.victim_team);
+            self.victim_team = best_voted_team(&self.victim_team_votes, self.victim_team, team_size);
         }
         if live.attacker_team_votes.is_empty() || is_cause_only_weapon(self.weapon_name.as_deref())
             || !(self.attacker_compatible(live.attacker_team, live.attacker_name.as_deref())
@@ -192,9 +210,7 @@ impl MatchEvent {
         {
             return;
         }
-        if separate {
-            seed_attacker_votes(&mut self.attacker_team_votes, self.attacker_team, team_size);
-        }
+        seed_attacker_votes(&mut self.attacker_team_votes, self.attacker_team, team_size);
         for &(team, hits) in &live.attacker_team_votes {
             if let Some(v) = self.attacker_team_votes.iter_mut().find(|v| v.0 == team) {
                 v.1 = combine(v.1, hits);
@@ -222,6 +238,15 @@ impl MatchEvent {
             }
             names.is_none_or(|(a, b)| compatible_name(a, b))
         };
+        let same_incomplete_after_victim = self.action == "knock"
+            && newer.action == "knock"
+            && (self.attacker_name.is_none() || newer.attacker_name.is_none())
+            && same_knock_target(
+                &self.victim_name,
+                self.weapon_name.as_deref(),
+                &newer.victim_name,
+                newer.weapon_name.as_deref(),
+            );
         (self.action == "knock") == (newer.action == "knock")
             && compatible_player(
                 Some(self.victim_team), Some(newer.victim_team),
@@ -230,7 +255,7 @@ impl MatchEvent {
             && (compatible_player(
                 self.attacker_team, newer.attacker_team,
                 self.attacker_name.as_deref(), newer.attacker_name.as_deref(),
-            ) || self.same_incomplete_knock(newer))
+            ) || same_incomplete_after_victim)
     }
 
     // A missing attacker name cannot establish identity across badges.
@@ -284,7 +309,19 @@ impl MatchEvent {
         (attacker, victim)
     }
 
-    pub(crate) fn roster_sides(&self, roster: &[String], team: Option<u8>) -> (bool, bool) {
+    pub(crate) fn squad_sides(&self, roster: &[String], team: Option<u8>, size: usize) -> (bool, bool) {
+        let roster = &roster[..size.min(roster.len())];
+        let (attacker, victim) = self.roster_sides(roster, team);
+        if size != 1 || roster.is_empty() {
+            return (attacker, victim);
+        }
+        // A plausible rival name in Solo outweighs a flickering team badge.
+        let rival = |n: &str| !is_weak_name(n) && count_bad_chars(n) == 0
+            && normalize_nick_core(n).len() >= 4 && !roster.iter().any(|r| names_similar(r, n));
+        (attacker && !self.attacker_name.as_deref().is_some_and(rival), victim && !rival(&self.victim_name))
+    }
+
+    fn roster_sides(&self, roster: &[String], team: Option<u8>) -> (bool, bool) {
         let mut attacker = team.is_some() && self.attacker_team == team;
         let mut victim = Some(self.victim_team) == team;
         for nick in roster {
@@ -404,12 +441,27 @@ impl ParsedRow {
             && self.attacker_name.as_deref().is_none_or(is_weak_name)
     }
 
+    pub(crate) fn independent_read(&self) -> bool {
+        !self.cached_attack
+    }
+
     pub(crate) fn clean_player_attack(&self) -> bool {
-        !self.cached_attack && !self.is_cause_only && self.weapon_name.is_some() && self.attacker_team.is_some()
-            && self.attacker_name.as_deref().is_some_and(|s| {
-                !is_phantom_cause_attacker(Some(s)) && count_bad_chars(s) == 0
-            })
+        self.independent_read() && !self.is_cause_only && player_attack_fields(
+            self.attacker_team, self.attacker_name.as_deref(), self.weapon_name.as_deref(), &self.victim_name,
+        )
+    }
+
+    pub(crate) fn required_hits(&self) -> u32 {
+        if self.attacker_team.is_none() && self.weapon_name.is_some() && !self.is_cause_only
             && !is_weak_name(&self.victim_name) && count_bad_chars(&self.victim_name) == 0
+            && self.attacker_name.as_deref().is_some_and(|a| !is_weak_name(a))
+        {
+            3
+        } else if is_degraded_row(self) {
+            4
+        } else {
+            2
+        }
     }
 }
 
@@ -438,6 +490,8 @@ struct AliveReadings {
 #[derive(Debug, Clone, Serialize)]
 pub struct EnemyEvidence {
     cap: usize,
+    // A conflicting set can identify candidates, but cannot exclude any team.
+    confirmed_count: Option<usize>,
     // None means there is no fresh HUD window. An empty list means no sightings yet.
     sightings: Option<Vec<EnemySighting>>,
 }
@@ -445,14 +499,14 @@ pub struct EnemyEvidence {
 #[derive(Debug, Clone, Serialize)]
 struct EnemySighting {
     team: u8,
-    // Resolve the player from the journal after display-only dictionary corrections.
-    // A missing event ID proves the team only, never a particular player.
-    event_id: Option<u64>,
+    // Display dictionaries change names, never the canonical player order.
+    slot: Option<usize>,
     victim: bool,
     at_ms: u64,
 }
 
 const ROW_GAP_MS: u64 = 1_800;
+const HUD_GAP_MS: u64 = 4_000;
 
 fn same_knock_window(first: u64, last: u64, now: u64) -> bool {
     now.saturating_sub(last) <= 2_000 || now.saturating_sub(first) <= 7_500
@@ -516,6 +570,15 @@ impl KnockRead {
             .or_else(|| (!implausible_badge(team, team_size)).then_some(team))
     }
 
+    fn same_observation(&self, newer: &Self) -> bool {
+        if self.event_id.is_some() || newer.event_id.is_some() {
+            return self.event_id == newer.event_id;
+        }
+        self.recent(newer.first_ms)
+            && ((self.confirmed_badges.is_some() && self.confirmed_badges == newer.confirmed_badges)
+                || (self.slot == newer.slot && self.badges.is_some() && self.badges == newer.badges))
+    }
+
     fn recent(&self, now_ms: u64) -> bool {
         if self.event_id.is_none() && self.confirmed_badges.is_none() {
             return now_ms.saturating_sub(self.last_ms) <= ROW_GAP_MS;
@@ -562,9 +625,10 @@ impl KnockRead {
             && pair.zip(self.badges).is_none_or(|(new, old)| new.1 == old.1)
     }
 
-    fn observe_badges(&mut self, pair: (u8, u8), now_ms: u64) -> bool {
+    fn observe_badges(&mut self, pair: (u8, u8), now_ms: u64, team_size: usize) -> bool {
         // Keep the last confirmed pair during flicker. Three consistent new
-        // reads can correct it in place even if neither name ever becomes legible.
+        // reads can correct it in place even if neither name ever becomes legible,
+        // but an implausible attacker badge must never replace a plausible confirmed one.
         if self.badges == Some(pair) && self.hits >= 3 {
             return false;
         }
@@ -575,6 +639,13 @@ impl KnockRead {
         }
         self.hits += 1;
         if self.hits != 3 {
+            return false;
+        }
+        if self
+            .confirmed_badges
+            .is_some_and(|(old_a, _)| !implausible_badge(old_a, team_size))
+            && implausible_badge(pair.0, team_size)
+        {
             return false;
         }
         let previous = self.confirmed_badges.replace(pair);
@@ -610,15 +681,18 @@ pub struct MatchTracker {
     lobby_samples: u8,
     pub hud_killed: Option<u8>,
     pending_killed: Option<u8>,
+    last_capture_ms: u64,
     last_alive_sample: Option<(u8, u64)>,
     alive_since_ms: Option<u64>,
     alive_count_since_ms: Option<u64>,
+    explained_death_ids: std::collections::BTreeSet<u64>,
     squad_knocks: Vec<KnockRead>,
     pub feed_from_id: Option<u64>,
     pending_alive: Option<(u8, u64)>,
     pub started_at_unix: Option<u64>,
     pub manual_nicknames: Vec<String>,
     detected_squad_slots: [Option<String>; 4],
+    pending_squad_slots: [Option<String>; 4],
     pub events: Vec<MatchEvent>,
     pending: Vec<PendingEvent>,
     // At most one previous clean player reading per recent event.
@@ -654,15 +728,18 @@ impl MatchTracker {
             lobby_samples: 0,
             hud_killed: None,
             pending_killed: None,
+            last_capture_ms: 0,
             last_alive_sample: None,
             alive_since_ms: None,
             alive_count_since_ms: None,
+            explained_death_ids: std::collections::BTreeSet::new(),
             squad_knocks: Vec::new(),
             feed_from_id: None,
             pending_alive: None,
             started_at_unix: None,
             manual_nicknames: Vec::new(),
-            detected_squad_slots: [None, None, None, None],
+            detected_squad_slots: Default::default(),
+            pending_squad_slots: Default::default(),
             events: Vec::new(),
             pending: Vec::new(),
             player_rechecks: BTreeMap::new(),
@@ -682,36 +759,79 @@ impl MatchTracker {
         self.proposed_match.as_ref()?.current_match_id.as_deref()
     }
 
+    // The UI stays on the last accepted match. Capture follows the newest
+    // pending ID, including when another round starts before confirmation.
+    pub fn capture_match(&self) -> &Self {
+        let mut current = self;
+        while let Some(next) = current.proposed_match.as_deref() {
+            current = next;
+        }
+        current
+    }
+
+    pub fn capture_match_mut(&mut self) -> &mut Self {
+        let mut current = self;
+        while let Some(ref mut next) = current.proposed_match {
+            current = next;
+        }
+        current
+    }
+
     pub fn keep_current_match(&mut self) {
         if let Some(mut captured) = self.proposed_match.take() {
             // The candidate was a false alarm. Merge observations made while the prompt was open.
+            let had_captured_cut = captured.feed_from_id.is_some();
+            let self_max_id = self.events.iter().map(|e| e.id).max().unwrap_or(0);
+            let self_hud_alive = self.hud_alive;
+            let captured_hud_alive = captured.hud_alive;
+            // Equal counters alone cannot bridge an OCR gap or a later count change.
+            let continuous = self.last_alive_sample.is_some_and(|(_, last)| {
+                let first = captured.alive_since_ms.unwrap_or(captured.last_capture_ms);
+                first.saturating_sub(last) <= HUD_GAP_MS
+                    && captured.alive_since_ms == captured.alive_count_since_ms
+                    && captured.boundary_alive.is_none()
+            });
             captured.detected_my_nick.clone_from(&self.detected_my_nick);
+            let later = captured.proposed_match.take();
             captured.restore_from_session(&SessionState::from_tracker(self));
-            captured.feed_from_id = self.feed_from_id;
+            captured.proposed_match = later;
+            if !had_captured_cut {
+                captured.feed_from_id = self.feed_from_id.map(|cut| cut.min(self_max_id + 1));
+            }
             captured.pre_bind_started_unix = self.pre_bind_started_unix;
             captured.match_status = self.match_status.clone();
             captured.knock_timeout_secs = self.knock_timeout_secs;
             captured.use_absolute_ts = self.use_absolute_ts;
             captured.hud_killed = captured.hud_killed.or(self.hud_killed);
-            if captured.alive_since_ms.is_none() {
+            if continuous && (captured_hud_alive.is_none() || captured_hud_alive == self_hud_alive) {
                 captured.alive_since_ms = self.alive_since_ms;
                 captured.alive_count_since_ms = self.alive_count_since_ms;
-                captured.last_alive_sample = self.last_alive_sample;
+                captured.last_alive_sample = captured.last_alive_sample.or(self.last_alive_sample);
             }
+            captured.explained_death_ids.extend(&self.explained_death_ids);
             // restore_from_session has already mapped captured rows onto our event IDs.
             // Keep the latest slot, but don't lose an earlier confirmation or a log reset.
+            let mut claimed = vec![false; captured.squad_knocks.len()];
             for mut read in self.squad_knocks.drain(..) {
-                if let Some(current) = captured.squad_knocks.iter_mut()
-                    .find(|r| read.event_id.is_some() && r.event_id == read.event_id)
-                {
+                let matched = captured.squad_knocks.iter().take(claimed.len()).enumerate()
+                    .filter(|(i, r)| !claimed[*i] && read.same_observation(r))
+                    .max_by_key(|(_, r)| (r.slot == read.slot, r.last_ms))
+                    .map(|(i, _)| i);
+                if let Some(i) = matched {
+                    claimed[i] = true;
+                    let current = &mut captured.squad_knocks[i];
                     current.first_ms = current.first_ms.min(read.first_ms);
                     current.hidden |= read.hidden;
+                    current.rejected |= read.rejected;
                     current.confirmed_badges = current.confirmed_badges.or(read.confirmed_badges);
                     current.badges = current.badges.or(read.badges);
                     continue;
                 }
                 // Pending IDs are local to the tracker that observed the row.
                 read.pending_id = None;
+                if had_captured_cut {
+                    read.hidden = true;
+                }
                 captured.squad_knocks.push(read);
             }
             *self = *captured;
@@ -724,9 +844,11 @@ impl MatchTracker {
         self.lobby_samples = 0;
         self.hud_killed = None;
         self.pending_killed = None;
+        self.last_capture_ms = 0;
         self.last_alive_sample = None;
         self.alive_since_ms = None;
         self.alive_count_since_ms = None;
+        self.explained_death_ids.clear();
         self.squad_knocks.clear();
     }
 
@@ -742,6 +864,7 @@ impl MatchTracker {
         self.pre_bind_started_unix = None;
         self.match_status = "none".to_string();
         self.pending_match_id = None;
+        self.pending_match_id_misses = 0;
         self.proposed_match = None;
         self.dismissed_new_match_id = None;
         self.detected_my_nick = None;
@@ -752,7 +875,8 @@ impl MatchTracker {
         self.max_hud_alive = None;
         self.pending_alive = None;
         self.started_at_unix = None;
-        self.detected_squad_slots = [None, None, None, None];
+        self.detected_squad_slots = Default::default();
+        self.pending_squad_slots = Default::default();
         self.next_id = 1;
         self.next_pending_id = 1;
         self.start_ms = None;
@@ -761,6 +885,7 @@ impl MatchTracker {
     pub fn new_match(&mut self, new_match_id: String, nick: Option<String>) -> Self {
         let mut next = Self::new(self.team_size);
         next.knock_timeout_secs = self.knock_timeout_secs;
+        next.use_absolute_ts = self.use_absolute_ts;
         next.set_manual_nicknames(&self.manual_nicknames);
         next.current_match_id = Some(new_match_id);
         next.match_status = "new".to_string();
@@ -777,24 +902,14 @@ impl MatchTracker {
     }
 
     pub fn reset_for_seek(&mut self) {
-        self.boundary_hint = None;
-        self.boundary_alive = None;
-        self.reset_hud_evidence();
-        self.feed_from_id = None;
-        self.events.clear();
-        self.pending.clear();
-        self.my_team_id = None;
-        self.hud_alive = None;
-        self.min_hud_alive = None;
-        self.max_hud_alive = None;
-        self.pending_alive = None;
-        self.next_id = 1;
-        self.next_pending_id = 1;
-        self.start_ms = None;
+        // A recording may span rounds. Re-probe the watermark and HUD at the
+        // new position, keeping only configuration and the video clock mode.
+        self.reset();
     }
 
     pub fn restore_from_session(&mut self, s: &SessionState) {
         self.team_colors.extend(&s.team_colors);
+        self.pre_bind_started_unix = self.pre_bind_started_unix.or(s.pre_bind_started_unix);
         self.restore_and_merge(
             s.match_id.clone(),
             s.archive_key.clone(),
@@ -807,10 +922,12 @@ impl MatchTracker {
             s.squad_slots.as_ref(),
             &s.own_roster,
             &s.events,
+            None,
         );
         if let Some(proposed) = s.unbound.as_deref().filter(|p| p.match_id.is_some()) {
             let mut candidate = Self::new(self.team_size);
             candidate.knock_timeout_secs = self.knock_timeout_secs;
+            candidate.use_absolute_ts = self.use_absolute_ts;
             candidate.set_manual_nicknames(&self.manual_nicknames);
             candidate.restore_from_session(proposed);
             self.proposed_match = Some(Box::new(candidate));
@@ -818,6 +935,14 @@ impl MatchTracker {
     }
 
     pub fn restore_from_record(&mut self, r: &MatchRecord) {
+        self.restore_from_record_with_locked(r, None);
+    }
+
+    pub(crate) fn restore_from_record_with_locked(
+        &mut self,
+        r: &MatchRecord,
+        locked_restored: Option<&[bool]>,
+    ) {
         for (&tid, &rgb) in &r.team_colors {
             self.team_colors.entry(tid).or_insert(rgb);
         }
@@ -845,6 +970,7 @@ impl MatchTracker {
             r.squad_slots.as_ref(),
             &r.own_roster,
             &r.events,
+            locked_restored,
         );
         self.pre_bind_started_unix = self.pre_bind_started_unix.or(r.pre_bind_started_unix);
     }
@@ -863,6 +989,7 @@ impl MatchTracker {
         restored_slots: Option<&[Option<String>; 4]>,
         restored_roster: &[String],
         restored_events: &[MatchEvent],
+        locked_restored: Option<&[bool]>,
     ) {
         // Capture any live state observed since startup BEFORE replacing with restored history,
         // so events received while waiting for 2 Match ID reads are merged instead of dropped!
@@ -881,8 +1008,7 @@ impl MatchTracker {
         self.archive_key = archive_key;
         self.match_status = "resumed".to_string();
         self.pending_match_id = None;
-        self.proposed_match = None;
-        self.dismissed_new_match_id = None;
+        // Merging an archive into a just accepted match must keep later prompts.
         self.started_at_unix = Some(started_at_unix);
         if let Some(n) = restored_nick {
             self.set_detected_my_nick(n);
@@ -973,20 +1099,28 @@ impl MatchTracker {
             }
         }
         self.detected_squad_slots = merged_slots;
+        self.pending_squad_slots = Default::default();
 
-        self.player_rechecks.clear();
         self.events = restored_events.to_vec();
         for event in &mut self.events {
             event.clear_environment_attacker();
             event.restored = true;
+            if event.weapon_name.is_some() && event.weapon_score == 0.0 {
+                // Seed restored confirmed weapons so a single weak post-restart misread cannot overwrite them.
+                event.weapon_score = 0.75;
+                event.weapon_hits = event.weapon_hits.max(2);
+            }
         }
         self.next_id = self.events.iter().map(|e| e.id).max().unwrap_or(0) + 1;
         let first_live_id = self.next_id;
         // IDs follow confirmation order, which can differ from the chronological
         // order of a late-confirmed knock. Shift the cut and live IDs together.
         let previous_cut = self.feed_from_id;
-        let mut matched_restored = vec![false; restored_events.len()];
-        let mut knock_ids = BTreeMap::new();
+        let mut matched_restored = match locked_restored {
+            Some(mask) if mask.len() == restored_events.len() => mask.to_vec(),
+            _ => vec![false; restored_events.len()],
+        };
+        let mut event_ids = BTreeMap::new();
 
         for mut live_ev in live_events {
             let live_id = live_ev.id;
@@ -1049,45 +1183,50 @@ impl MatchTracker {
             }
             if let Some(idx) = merged_into {
                 matched_restored[idx] = true;
+                let prev_vic_team = self.events[idx].victim_team;
+                let prev_atk_team = self.events[idx].attacker_team;
+                let prev_atk_name = self.events[idx].attacker_name.clone();
                 self.events[idx].merge_badge_votes(&live_ev, self.team_size);
                 let ex = &mut self.events[idx];
                 ex.merge_cause(&live_ev, self.team_size);
                 let ex_is_cause = is_cause_only_weapon(ex.weapon_name.as_deref());
-                if !ex_is_cause && live_ev.confirmed_player_attack
-                    && (ex.attacker_team.is_none() || ex.attacker_team == live_ev.attacker_team)
-                    && (ex.attacker_name.is_none() || ex.attacker_name == live_ev.attacker_name)
-                    && (ex.weapon_name.is_none() || ex.weapon_name == live_ev.weapon_name)
-                {
-                    ex.confirmed_player_attack = true;
-                }
                 if previous_cut.is_some_and(|cut| live_ev.id >= cut) {
                     ex.id = first_live_id + live_ev.id - 1;
                 }
-                if is_knock {
-                    knock_ids.insert(live_id, ex.id);
-                }
+                event_ids.insert(live_id, ex.id);
                 if should_upgrade_name(&ex.victim_name, &live_ev.victim_name) {
-                    ex.victim_name = live_ev.victim_name;
+                    ex.victim_name.clone_from(&live_ev.victim_name);
                 }
                 if !ex_is_cause && ex.attacker_team.is_none() && live_ev.attacker_team.is_some() {
                     ex.attacker_team = live_ev.attacker_team;
                 }
                 if !ex_is_cause {
-                    if let Some(new_atk) = live_ev.attacker_name {
+                    if let Some(new_atk) = &live_ev.attacker_name {
                         let replace = ex
                             .attacker_name
                             .as_deref()
-                            .map(|old| should_upgrade_name(old, &new_atk))
+                            .map(|old| should_upgrade_name(old, new_atk))
                             .unwrap_or(true);
                         if replace {
-                            ex.attacker_name = Some(new_atk);
+                            ex.attacker_name = Some(new_atk.clone());
                         }
                     }
                 }
                 if live_ev.weapon_name.is_some() && ex.weapon_name.is_none() {
-                    ex.weapon_name = live_ev.weapon_name;
-                    ex.weapon_icon = live_ev.weapon_icon;
+                    ex.weapon_name = live_ev.weapon_name.clone();
+                    ex.weapon_icon = live_ev.weapon_icon.clone();
+                    ex.weapon_score = live_ev.weapon_score;
+                    ex.weapon_hits = live_ev.weapon_hits.max(1);
                     ex.is_wipe_credit = false;
+                }
+                let identity_mutated = ex.victim_team != prev_vic_team
+                    || ex.attacker_team != prev_atk_team
+                    || ex.attacker_name != prev_atk_name;
+                if identity_mutated {
+                    ex.confirmed_player_attack = false;
+                }
+                if ex.confirmed_by(&live_ev) {
+                    ex.confirmed_player_attack = true;
                 }
                 ex.seen_with_death |= live_ev.seen_with_death;
                 ex.headshot |= live_ev.headshot;
@@ -1108,15 +1247,17 @@ impl MatchTracker {
                     live_ev.id = self.next_id;
                     self.next_id += 1;
                 }
-                if is_knock {
-                    knock_ids.insert(live_id, live_ev.id);
-                }
+                event_ids.insert(live_id, live_ev.id);
                 self.events.push(live_ev);
             }
         }
+        self.explained_death_ids = self.explained_death_ids.iter()
+            .filter_map(|id| event_ids.get(id).copied()).collect();
+        self.player_rechecks = std::mem::take(&mut self.player_rechecks).into_iter()
+            .filter_map(|(id, check)| Some((*event_ids.get(&id)?, check))).collect();
         self.squad_knocks.retain_mut(|read| {
             if let Some(id) = read.event_id {
-                let Some(&new_id) = knock_ids.get(&id) else { return false };
+                let Some(&new_id) = event_ids.get(&id) else { return false };
                 read.event_id = Some(new_id);
             }
             true
@@ -1210,6 +1351,18 @@ impl MatchTracker {
         }
         self.pending_match_id_misses = 0;
         if self.current_match_id.as_deref() == Some(id.as_str()) {
+            // A stale watermark must not merge two pending rounds. Retract a
+            // single candidate only after two readings of its parent ID.
+            if let Some(candidate) = &self.proposed_match {
+                if candidate.proposed_match.is_some() {
+                    self.pending_match_id = None;
+                    return MatchIdTransition::None;
+                }
+                if !self.pending_match_id.as_ref().is_some_and(|(prev, _)| prev == &id) {
+                    self.pending_match_id = Some((id, 1));
+                    return MatchIdTransition::None;
+                }
+            }
             self.pending_match_id = None;
             self.keep_current_match();
             self.boundary_hint = None;
@@ -1221,13 +1374,13 @@ impl MatchTracker {
             }
             return MatchIdTransition::None;
         }
-        if let Some(cur) = self.current_match_id.as_deref() {
-            let has_boundary = self.has_boundary_hint()
-                || self
-                    .proposed_match
-                    .as_deref()
-                    .is_some_and(Self::has_boundary_hint);
-            if match_id_hamming(cur, &id) <= 2 && !has_boundary {
+        let active = self.capture_match();
+        if let Some(cur) = active.current_match_id.as_deref() {
+            // Only a boundary observed in this round authorizes a nearby ID.
+            // A lobby seen before the first prompt cannot authorize a third match.
+            let close = match_id_hamming(cur, &id) <= 2
+                || self.current_match_id.as_deref().is_some_and(|old| match_id_hamming(old, &id) <= 2);
+            if cur != id && close && !active.has_boundary_hint() {
                 self.pending_match_id = None;
                 return MatchIdTransition::None;
             }
@@ -1280,8 +1433,9 @@ impl MatchTracker {
         if extract_clan_tag(nick).is_some() {
             return nick;
         }
-        let mut seen = None;
-        let mut matches = 0;
+        let mut counts: BTreeMap<&'a str, usize> = BTreeMap::new();
+        let mut first_seen: Option<&'a str> = None;
+        let mut total = 0usize;
         for event in &self.events {
             let players = [
                 (event.attacker_team, event.attacker_name.as_deref()),
@@ -1295,14 +1449,24 @@ impl MatchTracker {
                 {
                     continue;
                 }
-                if seen.is_some_and(|first| conflicting_clans(first, name)) {
+                if first_seen.is_some_and(|first| conflicting_clans(first, name)) {
                     return nick;
                 }
-                seen = Some(name);
-                matches += 1;
+                if first_seen.is_none() {
+                    first_seen = Some(name);
+                }
+                *counts.entry(name).or_default() += 1;
+                total += 1;
             }
         }
-        seen.filter(|_| matches >= 2).unwrap_or(nick)
+        if total < 2 {
+            return nick;
+        }
+        counts
+            .into_iter()
+            .max_by_key(|&(name, cnt)| (cnt, name_quality(name)))
+            .map(|(name, _)| name)
+            .unwrap_or(nick)
     }
 
     fn has_boundary_hint(&self) -> bool {
@@ -1328,22 +1492,61 @@ impl MatchTracker {
             self.confirm_current_alive();
         }
         let current = self.observed_alive();
-        let previous = self.last_alive_sample.filter(|&(_, at)| now_ms.saturating_sub(at) <= 4_000);
+        let previous = self.last_alive_sample.filter(|&(_, at)| now_ms.saturating_sub(at) <= HUD_GAP_MS);
+        let mut newly_explained_ids: Vec<u64> = Vec::new();
         let explained = previous.is_some_and(|(prev, at)| {
             if prev <= val || prev - val > 6 { return false; }
-            let deaths: std::collections::BTreeSet<_> = self.events.iter().rev()
-                .take_while(|e| e.at_ms >= at)
-                .filter(|e| e.action != "knock" && !e.victim_name.starts_with("Player#"))
-                .map(|e| (e.victim_team, e.victim_name.as_str()))
-                .collect();
-            deaths.len() == (prev - val) as usize
+            let need = (prev - val) as usize;
+            let collect = |since_ms: u64, cross_boundary: bool| {
+                let mut deaths = std::collections::BTreeSet::new();
+                let mut ids = Vec::new();
+                for e in self.events.iter().rev().take_while(|e| e.at_ms >= since_ms) {
+                    if e.action == "knock"
+                        || e.victim_name.starts_with("Player#")
+                        || self.explained_death_ids.contains(&e.id)
+                    {
+                        continue;
+                    }
+                    if cross_boundary
+                        && e.at_ms < at
+                        && !e.last_seen_ms.is_some_and(|l| l >= at)
+                        && at.saturating_sub(e.at_ms) > 600
+                    {
+                        continue;
+                    }
+                    deaths.insert((e.victim_team, e.victim_name.as_str()));
+                    ids.push(e.id);
+                }
+                (deaths.len(), ids)
+            };
+            let (strict_len, strict_ids) = collect(at, false);
+            if strict_len == need {
+                newly_explained_ids = strict_ids;
+                return true;
+            }
+            if strict_len < need {
+                // Include deaths whose 1st frame preceded the previous HUD poll and
+                // confirmed across the boundary, without reaching before the current count began.
+                let lookback = at
+                    .saturating_sub(1_000)
+                    .max(self.alive_count_since_ms.unwrap_or(0));
+                let (ext_len, ext_ids) = collect(lookback, true);
+                if ext_len == need {
+                    newly_explained_ids = ext_ids;
+                    return true;
+                }
+            }
+            false
         });
+        if explained {
+            self.explained_death_ids.extend(newly_explained_ids);
+        }
         let mut since = now_ms;
         if current != Some(val) && !explained {
             // A second reading may be lower during a burst of deaths. An
             // opposite-direction reading must never confirm an isolated spike.
             let confirmed = self.pending_alive.filter(|&(pending, at)| {
-                now_ms.saturating_sub(at) <= 4_000 && (pending == val ||
+                now_ms.saturating_sub(at) <= HUD_GAP_MS && (pending == val ||
                     (pending > val && pending - val <= 3
                         && current.is_none_or(|cur| (val > cur) == (pending > cur))))
             });
@@ -1424,11 +1627,12 @@ impl MatchTracker {
 
     // The inventory describes the current POV. Never synthesize feed entries from it.
     pub fn observe_hud(&mut self, alive: Option<u8>, killed: Option<u8>, now_ms: u64) -> bool {
+        self.last_capture_ms = now_ms;
         let before = (self.hud_alive, self.observed_alive(), self.alive_since_ms, self.hud_killed);
         let pending = self.pending_killed.take();
         if let Some(val @ 1..=100) = alive {
             let recent = self.pending_alive.or(self.last_alive_sample)
-                .is_some_and(|(_, at)| now_ms.saturating_sub(at) <= 4000);
+                .is_some_and(|(_, at)| now_ms.saturating_sub(at) <= HUD_GAP_MS);
             self.update_hud_alive(val, now_ms);
             if self.boundary_alive.is_none() {
                 if killed.is_some() && killed == pending && recent {
@@ -1437,7 +1641,7 @@ impl MatchTracker {
                 self.pending_killed = killed;
             }
         } else if !self.in_lobby()
-            && self.last_alive_sample.is_some_and(|(_, at)| now_ms.saturating_sub(at) > 4_000)
+            && self.last_alive_sample.is_some_and(|(_, at)| now_ms.saturating_sub(at) > HUD_GAP_MS)
         {
             self.last_alive_sample = None;
             self.alive_since_ms = None;
@@ -1454,6 +1658,9 @@ impl MatchTracker {
             if read.event_id.is_some() || read.badges.is_some() {
                 read.hidden = true;
             }
+        }
+        if let Some(candidate) = &mut self.proposed_match {
+            candidate.clear_feed();
         }
     }
 
@@ -1494,7 +1701,7 @@ impl MatchTracker {
             .collect()
     }
 
-    /// Returns true while we have fewer than `team_size` clean full nicknames (e.g. if one slot only read a clan tag like "ICMBI").
+    /// Retry incomplete slots and verify a possible correction on the next HUD scan.
     pub fn squad_needs_retry(&self) -> bool {
         let good_count = self
             .detected_squad_slots
@@ -1502,7 +1709,7 @@ impl MatchTracker {
             .filter_map(|s| s.as_deref())
             .filter(|s| is_good_squad_name(s))
             .count();
-        good_count < self.team_size
+        good_count < self.team_size || self.pending_squad_slots.iter().any(Option::is_some)
     }
 
     /// Merges newly OCR'd bottom-left HUD teammates by fixed HUD slot (0..3) without ever erasing
@@ -1510,6 +1717,7 @@ impl MatchTracker {
     /// reads (e.g. "ITAGI" -> "[TAG] PlayerOne") on retry!
     pub fn merge_detected_squad_slots(&mut self, slots: &[(usize, String)]) -> bool {
         let mut changed = false;
+        let previous = std::mem::take(&mut self.pending_squad_slots);
         for (slot_idx, raw) in slots {
             if *slot_idx >= 4 {
                 continue;
@@ -1548,9 +1756,17 @@ impl MatchTracker {
                     let occupied = self.detected_squad_slots.iter().flatten().count();
                     if occupied < self.team_size && self.detected_squad_slots.iter().any(|s| s.is_none()) {
                         2 // preserve distinct restored player, place new player in free slot within team_size
-                    } else if name_quality(clean) > name_quality(existing) {
+                    } else if !is_good_squad_name(existing) && name_quality(clean) > name_quality(existing) {
+                        1
+                    } else if !is_good_squad_name(clean)
+                        || self.detected_my_nick.as_deref().is_some_and(|me| names_similar(me, existing))
+                        || self.events.iter().any(|e| e.action != "knock" && names_similar(&e.victim_name, existing))
+                    {
+                        3 // A spectator's HUD cannot replace a known dead player or our watermark.
+                    } else if previous[*slot_idx].as_deref().is_some_and(|n| names_similar(n, clean)) {
                         1
                     } else {
+                        self.pending_squad_slots[*slot_idx] = Some(clean.to_owned());
                         3
                     }
                 }
@@ -1577,18 +1793,14 @@ impl MatchTracker {
 
     pub fn own_roster(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        // Prioritize live HUD squad slots & detected watermark nick so secondary manual aliases never evict active teammates.
-        for n in self.detected_squad_slots.iter().flatten() {
-            if !out.iter().any(|e| names_similar(e, n)) {
-                out.push(self.with_confirmed_clan(n).to_owned());
-            }
+        // Personal identity, live slots, then manual names only for vacant seats.
+        if let Some(me) = self.primary_my_nick() {
+            out.push(me);
         }
-        if let Some(me) = &self.detected_my_nick {
-            if !out.iter().any(|e| names_similar(e, me)) {
-                out.push(self.with_confirmed_clan(me).to_owned());
+        for n in self.detected_squad_slots.iter().flatten().chain(&self.manual_nicknames) {
+            if out.len() == self.team_size {
+                break;
             }
-        }
-        for n in &self.manual_nicknames {
             if normalize_nick_core(n).len() >= 3 && !out.iter().any(|e| names_similar(e, n)) {
                 out.push(self.with_confirmed_clan(n).to_owned());
             }
@@ -1596,19 +1808,7 @@ impl MatchTracker {
         out
     }
 
-    fn matches_own_roster(&self, name: &str) -> bool {
-        if name.len() < 3 || name.starts_with("Player#") {
-            return false;
-        }
-        self.manual_nicknames
-            .iter()
-            .chain(self.detected_my_nick.iter())
-            .chain(self.detected_squad_slots.iter().flatten())
-            .any(|own| names_similar(own, name))
-    }
-
     fn roster_match<'a>(&self, roster: &'a [String], name: &str, badge: u8) -> Option<&'a String> {
-        let roster = &roster[..roster.len().min(self.team_size)];
         let outlier = implausible_badge(badge, self.team_size);
         // An impossible badge cannot identify a rival. Keep exact short names
         // attached to the squad both before and after its real number is known.
@@ -1643,7 +1843,8 @@ impl MatchTracker {
     }
 
     fn update_own_team(&mut self) {
-        let roster = self.own_roster();
+        let active = self.own_roster();
+        let roster = active.as_slice();
         // Fuzzy reads can establish a provisional number, but cannot outvote
         // a roster match just because a similarly named opponent is active.
         let mut votes: BTreeMap<(bool, u8), (usize, usize)> = BTreeMap::new();
@@ -1652,12 +1853,13 @@ impl MatchTracker {
         // from stealing opponent #52's kills as *MY_TEAM*).
         let mut solo_other_clean: BTreeMap<u8, usize> = BTreeMap::new();
         for (idx, ev) in self.events.iter().enumerate() {
-            let (attacker, victim) = ev.roster_sides(&roster, None);
+            let (attacker, victim) = ev.roster_sides(roster, None);
             let mut vote = |id, name: &str| {
                 if implausible_badge(id, self.team_size) {
                     return;
                 }
-                let strong = roster.iter().any(|nick| matches_roster_badge(name, nick));
+                let strong = roster.iter().any(|nick| matches_roster_badge(name, nick))
+                    || exact_roster_match(roster, name).is_some();
                 let entry = votes.entry((strong, id)).or_default();
                 entry.0 += 1;
                 entry.1 = idx;
@@ -1701,28 +1903,22 @@ impl MatchTracker {
             !roster.is_empty() && !implausible_badge(id, self.team_size)
                 && !(self.team_size == 1 && solo_other_clean.get(&id).copied().unwrap_or(0) >= 2)
         }));
-        for ev in &mut self.events {
-            let (mut attacker, mut victim) = ev.roster_sides(&roster, self.my_team_id);
-            if self.team_size == 1 && !roster.is_empty() {
-                if attacker
-                    && ev.attacker_name.as_deref().is_some_and(|n| {
-                        !is_weak_name(n)
-                            && count_bad_chars(n) == 0
-                            && normalize_nick_core(n).len() >= 4
-                            && !roster.iter().any(|r| names_similar(r, n))
-                    })
-                {
-                    attacker = false;
+        if let Some(mine) = self.my_team_id {
+            for r in &mut self.squad_knocks {
+                if let Some((a, v)) = r.confirmed_badges {
+                    if v == 0 {
+                        r.confirmed_badges = Some((a, mine));
+                    }
                 }
-                if victim
-                    && !is_weak_name(&ev.victim_name)
-                    && count_bad_chars(&ev.victim_name) == 0
-                    && normalize_nick_core(&ev.victim_name).len() >= 4
-                    && !roster.iter().any(|r| names_similar(r, &ev.victim_name))
-                {
-                    victim = false;
+                if let Some((a, v)) = r.badges {
+                    if v == 0 {
+                        r.badges = Some((a, mine));
+                    }
                 }
             }
+        }
+        for ev in &mut self.events {
+            let (attacker, victim) = ev.squad_sides(roster, self.my_team_id, self.team_size);
             ev.is_own_team = attacker || victim;
         }
     }
@@ -1731,6 +1927,7 @@ impl MatchTracker {
         if let Some(candidate) = &mut self.proposed_match {
             return candidate.ingest_capture(rows, badges, now_ms);
         }
+        self.last_capture_ms = now_ms;
         let mut claims = FrameClaims::default();
         let journal_changed = self.ingest_rows(rows, now_ms, &mut claims);
         let mut changed = journal_changed;
@@ -1849,7 +2046,7 @@ impl MatchTracker {
                 read.rejected = rejected;
             }
             if let Some(pair) = pair {
-                changed |= read.observe_badges(pair, now_ms)
+                changed |= read.observe_badges(pair, now_ms, self.team_size)
                     && self.alive_since_ms.is_some_and(|since| read.first_ms >= since);
             }
             if let Some(id) = read.event_id {
@@ -1892,7 +2089,7 @@ impl MatchTracker {
             .filter(|p| p.status != "dead" && !p.name.starts_with("Player#")).count();
         let cap = (self.hud_alive? as usize).checked_sub(own)?;
         let Some(since) = self.alive_since_ms else {
-            return Some(EnemyEvidence { cap, sightings: None });
+            return Some(EnemyEvidence { cap, confirmed_count: None, sightings: None });
         };
         let current = self.alive_count_since_ms.unwrap_or(since);
         let recent = || events.iter().rev().take_while(move |e| e.at_ms >= since)
@@ -1928,9 +2125,16 @@ impl MatchTracker {
                 return;
             }
             if cap <= 1 {
+                let attacked_us = (!victim && event.is_some_and(|e| e.victim_team == mine))
+                    || (on_us && slot.is_none());
+                let attacker_of_last_death = !victim
+                    && last_death.is_some_and(|d| at_ms == d)
+                    && event.is_some_and(|e| e.action != "knock" && e.victim_team != mine);
                 // Equal timestamps cannot establish the order of the two icons.
-                let stale = if on_us {
+                let stale = if attacked_us {
                     last_death.is_some_and(|death| at_ms <= death)
+                } else if attacker_of_last_death {
+                    false
                 } else {
                     at_ms < current
                 };
@@ -1938,10 +2142,9 @@ impl MatchTracker {
                     return;
                 }
             }
-            let event_id = event.filter(|_| slot.is_some()).map(|e| e.id);
-            let entry = sightings.entry((team, slot)).or_insert(EnemySighting { team, event_id, victim, at_ms });
+            let entry = sightings.entry((team, slot)).or_insert(EnemySighting { team, slot, victim, at_ms });
             if at_ms > entry.at_ms {
-                *entry = EnemySighting { team, event_id, victim, at_ms };
+                *entry = EnemySighting { team, slot, victim, at_ms };
             }
         };
         for e in recent().filter(|e| !e.is_wipe_credit) {
@@ -1983,20 +2186,21 @@ impl MatchTracker {
             // Its timestamp still matters for Recent. Apply this only after
             // filtering by time so it cannot renew a stale player sighting.
             let mut named = std::collections::BTreeSet::new();
-            for s in selected.iter_mut().filter(|s| s.event_id.is_some()) {
+            for s in selected.iter_mut().filter(|s| s.slot.is_some()) {
                 named.insert(s.team);
                 if let Some(anonymous) = sightings.get(&(s.team, None)) {
                     s.at_ms = s.at_ms.max(anonymous.at_ms);
                 }
             }
-            selected.retain(|s| s.event_id.is_some() || !named.contains(&s.team));
+            selected.retain(|s| s.slot.is_some() || !named.contains(&s.team));
             selected
         };
         let mut selected = distinct(false);
         if cap > 1 && selected.len() > cap && current > since {
             selected = distinct(true);
         }
-        Some(EnemyEvidence { cap, sightings: Some(selected) })
+        let confirmed_count = (selected.len() <= cap).then_some(selected.len());
+        Some(EnemyEvidence { cap, confirmed_count, sightings: Some(selected) })
     }
 
     #[cfg(test)]
@@ -2134,6 +2338,10 @@ impl MatchTracker {
         let cause = is_cause_only_weapon(ev.weapon_name.as_deref());
         let (id, last_seen) = (ev.id, ev.last_seen());
         let verified = self.confirms_player_attack(id, row, last_seen);
+        if !row.independent_read() {
+            // The row is still visible, but its cached fields add no new votes.
+            return false;
+        }
         let recovered = cause && verified;
         if recovered {
             let ev = &mut self.events[idx];
@@ -2153,7 +2361,7 @@ impl MatchTracker {
             let ev = &mut self.events[idx];
             ev.seed_victim_votes(team_size);
             record_team_vote(&mut ev.victim_team_votes, row.victim_team, row, team_size);
-            let voted_team = best_voted_team(&ev.victim_team_votes, ev.victim_team);
+            let voted_team = best_voted_team(&ev.victim_team_votes, ev.victim_team, team_size);
             if voted_team != ev.victim_team {
                 ev.victim_team = voted_team;
                 victim_team_changed = true;
@@ -2249,16 +2457,23 @@ impl MatchTracker {
         }
         if upgraded {
             let ev_ref = &self.events[idx];
-            let by_name = ev_ref
-                .attacker_name
-                .as_deref()
-                .is_some_and(|n| self.matches_own_roster(n))
-                || self.matches_own_roster(&ev_ref.victim_name);
-            if ev_ref.action != "knock" && ev_ref.weapon_name.is_some() && self.discard_phantom_knocks(&self.own_roster()) {
+            let roster = self.own_roster();
+            let by_name = ev_ref.roster_sides(&roster, None) != (false, false);
+            if ev_ref.action != "knock" && ev_ref.weapon_name.is_some() && self.discard_phantom_knocks(&roster) {
                 self.update_own_team();
                 return true;
             }
-            if attacker_changed || victim_team_changed || self.my_team_id.is_none() || by_name || self.events[idx].attacker_team.is_none() {
+            let solo_own_conflict = self.team_size == 1
+                && self
+                    .my_team_id
+                    .is_some_and(|id| self.events[idx].attacker_team == Some(id) || self.events[idx].victim_team == id);
+            if attacker_changed
+                || victim_team_changed
+                || self.my_team_id.is_none()
+                || by_name
+                || self.events[idx].attacker_team.is_none()
+                || solo_own_conflict
+            {
                 self.update_own_team();
             } else if self
                 .my_team_id
@@ -2564,9 +2779,24 @@ impl MatchTracker {
                         && (same_width || p_same_vic_clan || normalize_nick_core(&row.victim_name).len() >= 6))
                         || (p_same_atk_name && normalize_nick_core(&row.victim_name).len() >= p_min_len)))
             {
+                if !row.independent_read() || p.last_seen_ms == now_ms {
+                    p.last_attack = None;
+                    claimed_pending.push((row.row_slot, p.id));
+                    return false;
+                }
+                // A single player read followed by a zone cannot prove a kill.
+                // Start a fresh cause vote and drop all unconfirmed player fields.
+                if row.is_cause_only && !p.row.is_cause_only {
+                    p.hits = 0;
+                    p.row = row.clone();
+                    p.weapon_hits = 0;
+                    p.last_attack = None;
+                    p.attacker_votes.clear();
+                    p.attacker_team_votes.clear();
+                }
                 p.hits += 1;
                 p.seen_with_death |= seen_with_death;
-                if !row.clean_player_attack() || p.last_seen_ms == now_ms {
+                if !row.clean_player_attack() {
                     p.last_attack = None;
                 }
                 p.last_seen_ms = now_ms;
@@ -2579,7 +2809,7 @@ impl MatchTracker {
                     record_vote(&mut p.victim_votes, &row.victim_name);
                 }
                 record_team_vote(&mut p.victim_team_votes, row.victim_team, row, self.team_size);
-                let voted_team = best_voted_team(&p.victim_team_votes, p.row.victim_team);
+                let voted_team = best_voted_team(&p.victim_team_votes, p.row.victim_team, self.team_size);
                 if voted_team != p.row.victim_team {
                     p.row.victim_team = voted_team;
                     if voted_team == row.victim_team {
@@ -2661,23 +2891,7 @@ impl MatchTracker {
         }
 
         let ready = if let Some(idx) = matched_idx {
-            let prow = &self.pending[idx].row;
-            let clean_missing_lbadge = prow.attacker_team.is_none()
-                && prow.weapon_name.is_some()
-                && !prow.is_cause_only
-                && !is_weak_name(&prow.victim_name)
-                && count_bad_chars(&prow.victim_name) == 0
-                && prow
-                    .attacker_name
-                    .as_deref()
-                    .is_some_and(|a| !is_weak_name(a));
-            let required_hits = if clean_missing_lbadge {
-                3
-            } else if is_degraded_row(prow) {
-                4
-            } else {
-                2
-            };
+            let required_hits = self.pending[idx].row.required_hits();
             if self.pending[idx].hits >= required_hits {
                 Some(self.pending.remove(idx))
             } else {
@@ -2685,6 +2899,9 @@ impl MatchTracker {
                 None
             }
         } else {
+            if !row.independent_read() {
+                return false;
+            }
             let pid = self.next_pending_id;
             self.next_pending_id += 1;
             claimed_pending.push((row.row_slot, pid));
@@ -2798,19 +3015,6 @@ impl MatchTracker {
         };
         let ts_label = format!("{:02}:{:02}", rel_sec / 60, rel_sec % 60);
 
-        let atk_is_own = r
-            .attacker_name
-            .as_deref()
-            .map(|n| self.matches_own_roster(n))
-            .unwrap_or(false);
-        let vic_is_own = self.matches_own_roster(&r.victim_name);
-        let is_own_team = atk_is_own
-            || vic_is_own
-            || self
-                .my_team_id
-                .map(|id| r.attacker_team == Some(id) || r.victim_team == id)
-                .unwrap_or(false);
-
         let ev_id = self.next_id;
         let confirmed_player_attack = confirmed.last_attack.as_ref()
             .is_some_and(|old| row.confirms_attack(old, self.team_size))
@@ -2820,7 +3024,7 @@ impl MatchTracker {
             self.confirms_player_attack(ev_id, row, now_ms);
         }
         let ev_width = r.victim_width_px;
-        let ev = MatchEvent {
+        let mut ev = MatchEvent {
             id: ev_id,
             ts_label,
             at_ms: ev_ms,
@@ -2843,9 +3047,12 @@ impl MatchTracker {
             headshot: r.headshot,
             weapon_name: r.weapon_name,
             weapon_icon: r.weapon_icon,
-            is_own_team,
+            is_own_team: false,
             is_wipe_credit,
         };
+        let roster = self.own_roster();
+        let (atk_is_own, vic_is_own) = ev.squad_sides(&roster, self.my_team_id, self.team_size);
+        ev.is_own_team = atk_is_own || vic_is_own;
         self.next_id += 1;
         claimed_events.push((row.row_slot, ev_id));
 
@@ -2857,7 +3064,6 @@ impl MatchTracker {
         let ev_atk_name = ev.attacker_name.clone();
         let ev_weap = ev.weapon_name.clone();
         let ev_hs = ev.headshot;
-        let roster = self.own_roster();
         let knock_reads = &mut self.squad_knocks;
         self.pending.retain(|p| {
             if p.last_seen_ms == now_ms {
@@ -2919,6 +3125,11 @@ impl MatchTracker {
             let same_ghost = vic_sim
                 || (weak && atk_ok)
                 || (same_w && atk_ok && weap_ok && names_loosely_related(&p.row.victim_name, &ev_vic_name));
+            if same_ghost {
+                for read in knock_reads.iter_mut().filter(|r| r.pending_id == Some(p.id)) {
+                    read.rejected = true;
+                }
+            }
             !same_ghost
         });
 
@@ -3033,12 +3244,23 @@ impl MatchTracker {
                     .and_then(|name| self.roster_match(&roster, name, e.attacker_team.unwrap_or(0)));
                 let vic_nick = self.roster_match(&roster, &e.victim_name, e.victim_team);
                 let same_orig_team = e.attacker_team == Some(e.victim_team);
-                // Opposing badges in the same row are independent evidence of two players.
-                if atk_nick.is_some() && vic_nick.is_some() && !same_orig_team {
+                let both_plausible_same_member = e
+                    .attacker_team
+                    .is_some_and(|a| !implausible_badge(a, self.team_size))
+                    && !implausible_badge(e.victim_team, self.team_size)
+                    && atk_nick == vic_nick;
+                // Opposing plausible badges matching the same roster member are independent rival evidence.
+                if atk_nick.is_some()
+                    && vic_nick.is_some()
+                    && !same_orig_team
+                    && both_plausible_same_member
+                {
                     continue;
                 }
-                if same_orig_team && (atk_nick.is_some() || vic_nick.is_some()) {
-                    if e.victim_team != team {
+                if (same_orig_team || (atk_nick.is_some() && vic_nick.is_some()))
+                    && (atk_nick.is_some() || vic_nick.is_some())
+                {
+                    if e.victim_team != team || e.attacker_team != Some(team) {
                         e.attacker_team = Some(team);
                         e.victim_team = team;
                         e.is_own_team = true;
@@ -3068,23 +3290,28 @@ impl MatchTracker {
             }
         }
         // In Squad mode (<=100 players, teams of 4 -> plausible UI teams 1..=35), snap impossible
-        // badge misreads (>38, e.g. #60, #76, #99) back to a player's already-observed plausible team.
-        if self.team_size == 4 {
+        // badge misreads (>35, e.g. #60, #76, #99) back to a player's already-observed plausible team.
+        if self.team_size == 4
+            && observations
+                .iter()
+                .any(|e| e.victim_team > 35 || e.attacker_team.is_some_and(|t| t > 35))
+        {
             let mut plausible_players: Vec<(u8, String)> = Vec::new();
-            for e in &observations {
-                if (1..=35).contains(&e.victim_team)
-                    && !is_weak_name(&e.victim_name)
-                    && normalize_nick_core(&e.victim_name).len() >= 5
+            let mut push_plausible = |tid: u8, name: &str| {
+                if (1..=35).contains(&tid)
+                    && !is_weak_name(name)
+                    && normalize_nick_core(name).len() >= 5
+                    && !plausible_players
+                        .iter()
+                        .any(|(t, n)| *t == tid && n.eq_ignore_ascii_case(name))
                 {
-                    plausible_players.push((e.victim_team, e.victim_name.clone()));
+                    plausible_players.push((tid, name.to_string()));
                 }
+            };
+            for e in &observations {
+                push_plausible(e.victim_team, &e.victim_name);
                 if let (Some(at), Some(an)) = (e.attacker_team, e.attacker_name.as_deref()) {
-                    if (1..=35).contains(&at)
-                        && !is_weak_name(an)
-                        && normalize_nick_core(an).len() >= 5
-                    {
-                        plausible_players.push((at, an.to_string()));
-                    }
+                    push_plausible(at, an);
                 }
             }
             let lookup_plausible = |name: &str| -> Option<u8> {
@@ -3104,13 +3331,13 @@ impl MatchTracker {
                 found
             };
             for e in &mut observations {
-                if e.victim_team > 38 {
+                if e.victim_team > 35 {
                     if let Some(real_t) = lookup_plausible(&e.victim_name) {
                         e.victim_team = real_t;
                     }
                 }
                 if let (Some(at), Some(an)) = (e.attacker_team, e.attacker_name.as_deref()) {
-                    if at > 38 {
+                    if at > 35 {
                         if let Some(real_t) = lookup_plausible(an) {
                             e.attacker_team = Some(real_t);
                         }
@@ -3821,10 +4048,16 @@ impl MatchTracker {
             // HUD timeouts only affect the display. A subsequent attack or death
             // clears the knock in this replay, even across a badge correction.
             let wipe = ev.is_wipe_credit || ev.weapon_name.is_none();
-            let finish_hint = wipe || (ev.action != "knock" && !is_weak_name(&ev.victim_name)
-                && vt.players.iter().any(|p| {
-                    p.status == "knocked" && names_similar(&p.name, &ev.victim_name)
-                }));
+            let finish_hint = wipe
+                || (ev.action != "knock"
+                    && !is_weak_name(&ev.victim_name)
+                    && vt.players.iter().any(|p| {
+                        p.status == "knocked"
+                            && (names_similar(&p.name, &ev.victim_name)
+                                || p.votes
+                                    .iter()
+                                    .any(|(v, _)| names_similar(v, &ev.victim_name)))
+                    }));
             let vrole = if ev.action == "knock" {
                 SlotLookup::KnockVictim
             } else {
@@ -3844,7 +4077,7 @@ impl MatchTracker {
             slot_map.push(EventSlots {
                 attacker: atk_slot,
                 victim: Some((ev.victim_team, vidx)),
-                finish: ev.action != "knock" && (wipe || (finish_hint && vt.players[vidx].status == "knocked")),
+                finish: ev.action != "knock" && (wipe || vt.players[vidx].status == "knocked"),
             });
 
             if ev.action == "knock" {
@@ -4010,11 +4243,7 @@ impl MatchTracker {
             my_nick: self.primary_my_nick(),
             match_id: self.current_match_id.clone(),
             detected_new_match_id: self.proposed_id().map(str::to_owned),
-            match_status: if self
-                .proposed_match
-                .as_deref()
-                .map_or(self.in_lobby(), Self::in_lobby)
-            {
+            match_status: if self.capture_match().in_lobby() {
                 if self.has_match_data() { "lobby".into() } else { "idle_lobby".into() }
             } else {
                 self.match_status.clone()
@@ -4239,13 +4468,13 @@ fn vote_attacker_team(
     let Some(id) = row.attacker_team else { return current };
     // Keep an anonymous badge as the tie-breaker when the attacker's
     // name first appears. Two matching named frames can then correct it.
-    if current.is_some_and(|old| old != id) && !(row.action == StatusKind::Knock && name.is_none())
+    if current.is_some_and(|old| old != id) && name.is_some()
         && !same_named_attacker(name, row.attacker_name.as_deref())
     {
         return current;
     }
     seed_attacker_votes(votes, current, team_size);
-    if row.action == StatusKind::Knock && name.is_none()
+    if name.is_none()
         && row.attacker_name.as_deref().is_some_and(|s| !is_weak_name(s))
     {
         for (_, hits) in votes.iter_mut() { *hits = 1; }
@@ -4305,16 +4534,22 @@ fn record_team_vote(votes: &mut Vec<(u8, u32, u32)>, team: u8, row: &ParsedRow, 
     }
 }
 
-fn best_voted_team(votes: &[(u8, u32, u32)], current: u8) -> u8 {
+fn best_voted_team(votes: &[(u8, u32, u32)], current: u8, team_size: usize) -> u8 {
+    let current_plausible = !implausible_badge(current, team_size);
     let mut best_team = current;
     let mut best_key = votes
         .iter()
         .find(|(t, _, _)| *t == current)
-        .map(|&(_, w, c)| (w, c))
-        .unwrap_or((0, 0));
+        .map(|&(_, w, c)| (current_plausible, w, c))
+        .unwrap_or((current_plausible, 0, 0));
     for &(t, w, c) in votes {
-        if (w, c) > best_key {
-            best_key = (w, c);
+        let plausible = !implausible_badge(t, team_size);
+        if current_plausible && !plausible {
+            continue;
+        }
+        let key = (plausible, w, c);
+        if key > best_key {
+            best_key = key;
             best_team = t;
         }
     }
@@ -4423,8 +4658,10 @@ pub(crate) fn distinct_clean_trailing_digits(a: &str, b: &str) -> bool {
     let sb = strip_clan_prefix(b).trim();
     let pa = sa.trim_end_matches(|c: char| c.is_ascii_digit());
     let pb = sb.trim_end_matches(|c: char| c.is_ascii_digit());
-    !pa.is_empty() && pa.eq_ignore_ascii_case(pb) && sa[pa.len()..] != sb[pb.len()..]
-        && count_bad_chars(pa) == 0
+    let same_prefix = !pa.is_empty()
+        && !pb.is_empty()
+        && (pa.eq_ignore_ascii_case(pb) || normalize_nick_core(pa) == normalize_nick_core(pb));
+    same_prefix && sa[pa.len()..] != sb[pb.len()..] && count_bad_chars(pa) == 0
 }
 
 fn conflicting_clans(a: &str, b: &str) -> bool {
@@ -5436,7 +5673,7 @@ mod tests {
             t.ingest_capture(&[], &[(1, 35, 37)], ms);
         }
         assert_eq!(sightings(&t).len(), 2);
-        assert!(sightings(&t).iter().all(|s| s.event_id.is_some()));
+        assert!(sightings(&t).iter().all(|s| s.slot.is_some()));
         // A later HUD drop without any corresponding death starts a new window.
         t.observe_hud(Some(3), None, 5500);
         t.observe_hud(Some(3), None, 6500);
@@ -5709,8 +5946,16 @@ mod tests {
         assert_eq!((t.hud_alive, t.min_hud_alive, t.alive_since_ms), (Some(8), Some(8), Some(3600)));
         t.observe_hud(None, None, 17000);
         assert_eq!(t.alive_since_ms, None);
+        t.use_absolute_ts = true;
+        t.current_match_id = Some("old123".into());
+        t.archive_key = Some("old123_r1".into());
+        t.set_detected_my_nick("PlayerOne");
+        t.merge_detected_squad_slots(&[(1, "PlayerOne".into())]);
         t.reset_for_seek();
         assert_eq!(t.hud_killed, None);
+        assert!(t.current_match_id.is_none() && t.effective_archive_id().is_none());
+        assert!(t.started_at_unix.is_none() && t.detected_my_nick.is_none());
+        assert!(t.use_absolute_ts && t.detected_squad_names().is_empty());
     }
 
     #[test]
@@ -6483,6 +6728,7 @@ mod tests {
             archive_key: None,
             date: "2023-11-14".into(),
             started_at_unix: 1_700_000_000,
+            pre_bind_started_unix: None,
             updated_at_unix: 1_700_000_025,
             team_size: 2,
             my_nick: Some("HeroOne".into()),
@@ -6592,6 +6838,7 @@ mod tests {
             archive_key: None,
             date: "2026-12-10".into(),
             started_at_unix: 1_700_000_000,
+            pre_bind_started_unix: None,
             updated_at_unix: 1_700_000_010,
             team_size: 4,
             my_nick: Some("HeroOne".into()),
@@ -6644,6 +6891,7 @@ mod tests {
             archive_key: None,
             date: "2026-12-10".into(),
             started_at_unix: 1_700_000_000,
+            pre_bind_started_unix: None,
             updated_at_unix: 1_700_000_020,
             team_size: 2,
             my_nick: Some("HeroOne".into()),
@@ -7368,12 +7616,13 @@ mod tests {
         assert_eq!(t.events.len(), 1);
         assert_eq!(t.events[0].weapon_name.as_deref(), Some("Bluezone"));
         assert_eq!(t.events[0].attacker_team, None);
-        // A real short nickname and weapon survive a stray zone icon.
+        // Two independent player reads survive a stray zone icon.
         let pvp = row(Some(21), Some("Fox"), 16, "CedarWolf", StatusKind::Kill, Some("M416"));
         bz.victim_team = 16;
         bz.victim_name = "CedarWolf".into();
         bz.weapon_score = 0.99;
         t.ingest_frame(std::slice::from_ref(&pvp), 12_000);
+        t.ingest_frame(std::slice::from_ref(&pvp), 12_125);
         t.ingest_frame(std::slice::from_ref(&bz), 12_250);
         t.ingest_frame(&[bz], 12_500);
         assert_eq!(t.events[1].attacker_name.as_deref(), Some("Fox"));
@@ -7663,5 +7912,207 @@ mod tests {
         assert_eq!(t18_inf.knocked_count, 1);
         assert_eq!(t18_inf.players[0].status, "knocked");
         assert_eq!(t18_inf.players[0].knocked_secs, None);
+    }
+
+    #[test]
+    fn enemy_evidence_cap_one_and_cross_boundary_hud_drop() {
+        // 1) H1: 2v1 -> 1v1 when enemy #35 kills our teammate before next HUD poll: #35 stays visible
+        let mut t = MatchTracker::new(2);
+        t.set_detected_my_nick("CedarWolf");
+        t.merge_detected_squad_slots(&[(0, "BlueHeron".into()), (1, "CedarWolf".into())]);
+        t.my_team_id = Some(37);
+        t.observe_hud(Some(3), None, 0);
+        t.observe_hud(Some(3), None, 1200);
+        let kill_us = row(Some(35), Some("LastBoss"), 37, "BlueHeron", StatusKind::Kill, Some("M416"));
+        t.ingest_frame(std::slice::from_ref(&kill_us), 1500);
+        t.ingest_frame(&[kill_us], 1750);
+        assert_eq!(attackers(&t), vec![35]);
+
+        // 2) H1: 2v2 -> 2v1 when enemy #20 kills enemy #30 before next HUD poll: #20 stays visible
+        let mut t2 = MatchTracker::new(2);
+        t2.set_detected_my_nick("CedarWolf");
+        t2.merge_detected_squad_slots(&[(0, "BlueHeron".into()), (1, "CedarWolf".into())]);
+        t2.my_team_id = Some(37);
+        t2.observe_hud(Some(3), None, 0);
+        t2.observe_hud(Some(3), None, 1200);
+        let enemy_kill = row(Some(20), Some("FinalTwo"), 30, "ThirdGuy", StatusKind::Kill, Some("AUG"));
+        t2.ingest_frame(std::slice::from_ref(&enemy_kill), 1500);
+        t2.ingest_frame(&[enemy_kill], 1750);
+        assert_eq!(attackers(&t2), vec![20]);
+        for at in [2000, 2250, 2500] {
+            t2.ingest_capture(&[], &[(0, 35, 37)], at);
+        }
+        let (cards, events) = t2.build_teams_and_canonical_events(true);
+        assert_eq!(attackers(&t2), [20, 35]);
+        assert_eq!(t2.enemy_evidence(&cards, &events).unwrap().confirmed_count, None);
+        let saved = crate::match_store::build_match_record(&t2, 2500, None);
+        assert_eq!(saved.events.len(), 1);
+        assert_eq!(saved.events[0].attacker_team, Some(20));
+
+        // 3) H2: death whose 1st frame preceded previous HUD poll by 200ms confirms drop immediately
+        // without resetting alive_since_ms, and cannot be double-counted on a subsequent bogus drop
+        let mut t3 = MatchTracker::new(2);
+        t3.observe_hud(Some(10), None, 0);
+        t3.observe_hud(Some(10), None, 1200);
+        assert_eq!(t3.alive_since_ms, Some(0));
+        let cross = row(Some(8), Some("Birch"), 9, "Pine", StatusKind::Kill, Some("M416"));
+        t3.ingest_frame(std::slice::from_ref(&cross), 1000);
+        t3.ingest_frame(&[cross], 1250);
+        t3.observe_hud(Some(9), None, 2400);
+        assert_eq!(t3.hud_alive, Some(9));
+        assert_eq!(t3.alive_since_ms, Some(0));
+        // Bogus 9->8 glitch on next poll must NOT reuse the already-explained death
+        t3.observe_hud(Some(8), None, 3600);
+        assert_eq!(t3.hud_alive, Some(9));
+    }
+
+    #[test]
+    fn restored_overlap_votes_and_plausible_badge_protection() {
+        // 1) H4: best_voted_team protects plausible #12 against 5 implausible #88 votes in Duo
+        let votes = vec![(12u8, 1u32, 0u32), (88u8, 5u32, 0u32)];
+        assert_eq!(best_voted_team(&votes, 12, 2), 12);
+        assert_eq!(best_voted_team(&[(88u8, 5u32, 0u32)], 12, 2), 12);
+        assert_eq!(best_voted_team(&[(12u8, 1u32, 0u32), (88u8, 5u32, 0u32)], 88, 2), 12);
+
+        // 2) H3: restored event with empty votes overlapping a live event (!separate) seeds its
+        // original badge vote so a single misread cannot flip it
+        let mut orig = MatchTracker::new(2);
+        orig.current_match_id = Some("h3test".into());
+        orig.started_at_unix = Some(1_700_000_000);
+        let clean = row(Some(10), Some("SniperOne"), 18, "BuddyOne", StatusKind::Kill, Some("M416"));
+        orig.ingest_frame(std::slice::from_ref(&clean), 5_000);
+        orig.ingest_frame(&[clean], 5_250);
+        let mut rec = crate::match_store::build_match_record(&orig, 6_000, None);
+        rec.events[0].victim_team_votes.clear();
+        rec.events[0].attacker_team_votes.clear();
+
+        let mut live = MatchTracker::new(2);
+        let glitch = row(Some(10), Some("SniperOne"), 19, "BuddyOne", StatusKind::Kill, Some("M416"));
+        live.ingest_frame(std::slice::from_ref(&glitch), 5_100);
+        live.ingest_frame(&[glitch], 5_350);
+        live.restore_from_record(&rec);
+        assert_eq!(live.events.len(), 1);
+        assert!(
+            live.events[0].victim_team_votes.iter().any(|&(t, _, _)| t == 18),
+            "restored victim badge vote must be seeded even on !separate overlap"
+        );
+    }
+
+    #[test]
+    fn keep_current_match_clear_feed_and_provisional_squad_knocks() {
+        // 1) H5: clear_feed forwards to proposed_match & keep_current_match keeps alive_since_ms when ALIVE unchanged
+        let mut t = MatchTracker::new(2);
+        t.current_match_id = Some("cur111".into());
+        t.observe_hud(Some(20), None, 1_000);
+        t.observe_hud(Some(20), None, 2_200);
+        assert_eq!(t.alive_since_ms, Some(1_000));
+        let mut cand = MatchTracker::new(2);
+        cand.current_match_id = Some("nxt222".into());
+        let r = row(Some(4), Some("Alpha"), 9, "Bravo", StatusKind::Kill, Some("M416"));
+        cand.ingest_frame(std::slice::from_ref(&r), 3_000);
+        cand.ingest_frame(&[r], 3_250);
+        t.proposed_match = Some(Box::new(cand));
+        t.clear_feed();
+        assert!(t.proposed_match.as_ref().unwrap().feed_from_id.is_some());
+        t.keep_current_match();
+        assert_eq!(t.alive_since_ms, Some(1_000));
+        assert_eq!(t.feed_from_id, Some(t.next_id));
+
+        // A later anonymous knock with the same badges must not inherit the
+        // earlier Reset Log cut or the expired observation window.
+        t.my_team_id = Some(37);
+        t.set_manual_nicknames(&["NorthWolf".into(), "BlueHeron".into()]);
+        for at in [3500, 3750, 4000] {
+            t.ingest_capture(&[], &[(0, 35, 37)], at);
+        }
+        t.clear_feed();
+        let mut later = t.new_match("nxt333".into(), None);
+        later.observe_hud(Some(20), None, 23000);
+        later.observe_hud(Some(20), None, 24200);
+        for at in [24500, 24750, 25000] {
+            later.ingest_capture(&[], &[(0, 35, 37)], at);
+        }
+        t.proposed_match = Some(Box::new(later));
+        t.keep_current_match();
+        assert_eq!(t.alive_since_ms, Some(23000));
+        assert_eq!(attackers(&t), [35]);
+
+        // 2) H6: provisional victim=0 in squad_knocks is bound to my_team_id on update_own_team
+        let mut t2 = MatchTracker::new(2);
+        t2.set_detected_my_nick("CedarWolf");
+        t2.merge_detected_squad_slots(&[(0, "BlueHeron".into()), (1, "CedarWolf".into())]);
+        t2.squad_knocks.push(KnockRead {
+            slot: 0,
+            first_ms: 1000,
+            last_ms: 1500,
+            hits: 3,
+            badges: Some((22, 0)),
+            confirmed_badges: Some((22, 0)),
+            vote_start_ms: 1000,
+            pending_id: None,
+            event_id: None,
+            hidden: false,
+            rejected: false,
+        });
+        let own = row(Some(14), Some("CedarWolf"), 5, "EnemyOne", StatusKind::Kill, Some("M416"));
+        t2.ingest_frame(std::slice::from_ref(&own), 2000);
+        t2.ingest_frame(&[own], 2250);
+        assert_eq!(t2.my_team_id, Some(14));
+        assert_eq!(t2.squad_knocks[0].confirmed_badges, Some((22, 14)));
+
+        // 3) H7: Solo update_own_team caps roster to 1 and treats exact 3-char own nick as strong
+        let mut solo = MatchTracker::new(1);
+        solo.set_manual_nicknames(&["Fox".into(), "OldMate".into()]);
+        let other = row(Some(21), Some("OldMate"), 30, "VictimOne", StatusKind::Kill, Some("M416"));
+        solo.ingest_frame(std::slice::from_ref(&other), 1000);
+        solo.ingest_frame(&[other], 1250);
+        assert_eq!(solo.my_team_id, None, "2nd manual nick must not bind Solo my_team_id");
+        let me = row(Some(7), Some("Fox"), 31, "VictimTwo", StatusKind::Kill, Some("M416"));
+        solo.ingest_frame(std::slice::from_ref(&me), 2000);
+        solo.ingest_frame(&[me], 2250);
+        assert_eq!(solo.my_team_id, Some(7));
+        let record = crate::match_store::build_match_record(&solo, 2250, None);
+        assert_eq!(record.own_roster, ["Fox"]);
+        assert_eq!((record.my_kills, record.squad_kills), (1, 1));
+        assert!(!record.events[0].is_own_team);
+    }
+
+    #[test]
+    fn teamkill_single_badge_glitch_spectate_slots_and_cause_only_cached_attack() {
+        // 1) M11: single-badge glitch on own-squad teamkill still resolves victim to my_team_id
+        let mut t = MatchTracker::new(2);
+        t.set_detected_my_nick("CedarWolf");
+        t.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        t.my_team_id = Some(12);
+        let tk = row(None, Some("CedarWolf"), 88, "BlueHeron", StatusKind::Kill, Some("Frag Grenade"));
+        for ts in [1000, 1250, 1500, 1750] {
+            t.ingest_frame(std::slice::from_ref(&tk), ts);
+        }
+        let (_, events) = t.build_teams_and_canonical_events(false);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].attacker_team, Some(12));
+        assert_eq!(events[0].victim_team, 12);
+
+        // 2) M12: dissimilar 1-frame read (e.g. spectate) must not overwrite a good squad slot
+        let mut t2 = MatchTracker::new(2);
+        t2.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        assert!(!t2.merge_detected_squad_slots(&[(0, "[LONG] SpectatedEnemy".into())]));
+        assert_eq!(t2.detected_squad_slots()[0].as_deref(), Some("CedarWolf"));
+
+        assert!(!t2.merge_detected_squad_slots(&[(0, "CedarWolf".into())]));
+        for expected in [false, true] {
+            assert_eq!(t2.merge_detected_squad_slots(&[(1, "AmberFinch".into())]), expected);
+        }
+        assert_eq!(t2.detected_squad_slots()[1].as_deref(), Some("AmberFinch"));
+
+        // 3) H9: cause_only + cached_attack frame must not promote a pending PvP hit into a confirmed event
+        let mut t3 = MatchTracker::new(2);
+        let pvp = row(Some(10), Some("SniperOne"), 20, "TargetOne", StatusKind::Kill, Some("M416"));
+        let mut zone_cached = row(None, None, 20, "TargetOne", StatusKind::Kill, Some("Bluezone"));
+        zone_cached.is_cause_only = true;
+        zone_cached.cached_attack = true;
+        t3.ingest_frame(std::slice::from_ref(&pvp), 1000);
+        t3.ingest_frame(&[zone_cached], 1250);
+        assert!(t3.events.is_empty());
     }
 }

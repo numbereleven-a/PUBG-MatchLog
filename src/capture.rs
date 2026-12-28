@@ -1079,6 +1079,11 @@ impl VideoCapturer {
     }
 
     fn open_at(video_path: &Path, fps: f64, start_sec: u64) -> Result<Self, String> {
+        if !fps.is_finite() || fps <= 0.0 {
+            return Err("Invalid video FPS".to_string());
+        }
+        let safe_input = safe_local_video_arg(video_path)
+            .ok_or_else(|| "Video file not found".to_string())?;
         let start_sec = start_sec.min(MAX_VIDEO_SEEK_SECS);
         let ffmpeg = find_ffmpeg().ok_or_else(|| {
             "ffmpeg.exe not found (needed only for Video Test mode; put ffmpeg.exe in PATH or next to app)"
@@ -1091,12 +1096,19 @@ impl VideoCapturer {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
         let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+        cmd.args([
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            "file",
+        ]);
         if start_sec > 0 {
             cmd.args(["-ss", &start_sec.to_string()]);
         }
         cmd.arg("-i")
-            .arg(video_path)
+            .arg(&safe_input)
             .args([
                 "-vf",
                 &vf,
@@ -1114,7 +1126,7 @@ impl VideoCapturer {
 
         let child = cmd
             .spawn()
-            .map_err(|e| format!("Failed to start ffmpeg ({}): {e}", ffmpeg.display()))?;
+            .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
 
         Ok(Self {
             child,
@@ -1153,6 +1165,17 @@ impl VideoCapturer {
     }
 }
 
+fn safe_local_video_arg(video_path: &Path) -> Option<PathBuf> {
+    if !video_path.is_file() {
+        return None;
+    }
+    if video_path.is_absolute() {
+        Some(video_path.to_path_buf())
+    } else {
+        Some(Path::new(".").join(video_path))
+    }
+}
+
 fn probe_video_crop(
     video_path: &Path,
     at_sec: u64,
@@ -1161,18 +1184,27 @@ fn probe_video_crop(
     w: usize,
     h: usize,
 ) -> Option<RoiFrame> {
+    let safe_input = safe_local_video_arg(video_path)?;
+    let at_sec = at_sec.min(MAX_VIDEO_SEEK_SECS);
     let ffmpeg = find_ffmpeg()?;
     #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let mut cmd = Command::new(&ffmpeg);
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
+    cmd.args([
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-protocol_whitelist",
+        "file",
+    ]);
     if at_sec > 0 {
         cmd.args(["-ss", &at_sec.to_string()]);
     }
     cmd.arg("-i")
-        .arg(video_path)
+        .arg(&safe_input)
         .args([
             "-frames:v",
             "1",
@@ -1226,7 +1258,7 @@ pub fn ffmpeg_available() -> bool {
 pub fn find_ffmpeg() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("FFMPEG_PATH") {
         let p = PathBuf::from(env_path);
-        if p.is_file() {
+        if p.is_absolute() && p.is_file() {
             return Some(p);
         }
     }

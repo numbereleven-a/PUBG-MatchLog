@@ -122,7 +122,7 @@ impl WinOcr {
         y0: usize,
         style: TextStyle,
     ) -> String {
-        if x1 <= x0 + 4 || x1 > img_w {
+        if x1 <= x0.saturating_add(4) || x1 > img_w {
             return String::new();
         }
         let sw = x1 - x0;
@@ -303,8 +303,8 @@ impl WinOcr {
         y1: usize,
         lo_thresh: f32,
     ) -> Option<(Vec<u8>, i32, i32)> {
-        if x1 <= x0 + 10
-            || y1 <= y0 + 10
+        if x1 <= x0.saturating_add(10)
+            || y1 <= y0.saturating_add(10)
             || x1 > img_w
             || y1.saturating_mul(img_w).saturating_mul(3) > rgb.len()
         {
@@ -369,8 +369,8 @@ impl WinOcr {
         y0: usize,
         y1: usize,
     ) -> Option<(Vec<u8>, i32, i32)> {
-        if x1 <= x0 + 10
-            || y1 <= y0 + 16
+        if x1 <= x0.saturating_add(10)
+            || y1 <= y0.saturating_add(16)
             || x1 > img_w
             || y1.saturating_mul(img_w).saturating_mul(3) > rgb.len()
         {
@@ -658,10 +658,24 @@ pub fn clean_player_name(raw: &str) -> String {
         .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '|' | '`' | '\''))
         .to_string();
 
+    // Glued clan tag with missing space or bracket-to-letter OCR glitch:
+    // "[BM37]Xjbnremjc_37" -> "[BM37] Xjbnremjc_37", "[oxlCOBREeeEe" -> "[ox] COBREeeEe",
+    // "(oxlKrkrb058" -> "[ox] Krkrb058", "LIKKAIHrociskjnb" -> "[IKKA] Hrociskjnb".
+    // Run BEFORE standalone bracket-tag discard so glued names with trailing bracket noise
+    // (e.g. "[BM37]Xjbnremjc_37)") are split rather than erased.
+    if let Some(split) = try_split_glued_clan_tag(&joined) {
+        return split;
+    }
+
     // A visible clan tag can survive OCR even when the nickname beside it disappears
     // (including bracket-garbled forms split by spaces such as "I LIVE i", "I KG j", "LIVE I").
-    if (joined.starts_with(['[', '(', '{'])
-        && (joined.ends_with([']', ')', '}']) || try_fix_clan_tag(&joined).is_some()))
+    let char_len = joined.chars().count();
+    let standalone_bracket_tag = joined.starts_with(['[', '(', '{'])
+        && ((joined.ends_with([']', ')', '}'])
+            && char_len <= 6
+            && !joined[1..joined.len().saturating_sub(1)].contains([']', ')', '}']))
+            || try_fix_clan_tag(&joined).is_some());
+    if standalone_bracket_tag
         || is_garbled_standalone_clan_tag(&joined)
         || (parts.len() == 2
             && parts[1].len() == 1
@@ -674,13 +688,6 @@ pub fn clean_player_name(raw: &str) -> String {
         return String::new();
     }
 
-    // Glued clan tag with missing space or bracket-to-letter OCR glitch:
-    // "[BM37]Xjbnremjc_37" -> "[BM37] Xjbnremjc_37", "[oxlCOBREeeEe" -> "[ox] COBREeeEe",
-    // "(oxlKrkrb058" -> "[ox] Krkrb058", "LIKKAIHrociskjnb" -> "[IKKA] Hrociskjnb".
-    if let Some(split) = try_split_glued_clan_tag(&joined) {
-        return split;
-    }
-
     joined
 }
 
@@ -691,6 +698,7 @@ fn try_split_glued_clan_tag(joined: &str) -> Option<String> {
     }
     fn clean_trim(s: &str) -> &str {
         s.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '|' | '`' | '\''))
+            .trim_end_matches(|c: char| matches!(c, ']' | ')' | '}'))
     }
 
     // Case A: Explicit opening bracket '[' or '('
@@ -928,5 +936,9 @@ mod tests {
         assert_eq!(clean_ppocr_name("PRO Sniper"), "PROSniper");
         assert_eq!(clean_ppocr_name("AB Ace"), "ABAce");
         assert_eq!(clean_ppocr_name("XY Maple_76"), "[XY] Maple_76");
+        // Glued clan tag with trailing ')' must split rather than being discarded as a standalone tag
+        assert_eq!(clean_player_name("[BM37]Xjbnremjc_37)"), "[BM37] Xjbnremjc_37");
+        assert_eq!(clean_player_name("(PlayerOne)"), "(PlayerOne)");
+        assert!(clean_player_name("[TAG]").is_empty());
     }
 }

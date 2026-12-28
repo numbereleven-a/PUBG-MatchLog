@@ -22,17 +22,36 @@ pub struct DebugLogger {
     bytes_written: u64,
     capped: bool,
     last_dedup: Option<(String, Instant)>,
+    open_retry_after: Option<Instant>,
     saved_frames: u32,
     known_frames_count: Option<usize>,
+}
+
+// OS and archive errors can contain absolute paths, including spaces.
+// Keep the operation and the OS error after ": " in the session log.
+fn log_message(msg: &str) -> String {
+    let mut line = msg.replace(['\r', '\n'], " ");
+    let mut offset = 0;
+    while let Some(start) = line.as_bytes()[offset..].windows(3).position(|w| {
+        (w[0].is_ascii_alphabetic() && w[1] == b':' && matches!(w[2], b'\\' | b'/'))
+            || w.starts_with(b"\\\\")
+    }) {
+        let start = offset + start;
+        let end = line[start..].find(": ").map_or(line.len(), |i| start + i);
+        line.replace_range(start..end, "<path>");
+        offset = start + "<path>".len();
+    }
+    line
 }
 
 impl DebugLogger {
     pub fn new(base_dir: &Path, enabled: bool, save_miss_frames: bool) -> Self {
         let logs_dir = base_dir.join("logs");
         let st = unsafe { GetLocalTime() };
+        let pid = std::process::id();
         let session_tag = format!(
-            "{:04}{:02}{:02}_{:02}{:02}{:02}",
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+            "{:04}{:02}{:02}_{:02}{:02}{:02}_p{}",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, pid
         );
         let mut logger = Self {
             enabled,
@@ -44,6 +63,7 @@ impl DebugLogger {
             bytes_written: 0,
             capped: false,
             last_dedup: None,
+            open_retry_after: None,
             saved_frames: 0,
             known_frames_count: None,
         };
@@ -53,9 +73,15 @@ impl DebugLogger {
         logger
     }
 
+    pub fn is_active(&self) -> bool {
+        self.enabled && !self.capped
+    }
+
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if enabled {
+            self.last_dedup = None;
+            self.open_retry_after = None;
             self.ensure_open();
             self.line("DEBUG_LOG enabled");
         } else {
@@ -130,7 +156,10 @@ impl DebugLogger {
         let keep = MAX_TOTAL_SAVED_FRAMES.saturating_sub(1);
         let remove_count = frames.len().saturating_sub(keep);
         let mut removed = 0usize;
-        for (_, path) in frames.iter().take(remove_count) {
+        for (_, path) in &frames {
+            if removed >= remove_count {
+                break;
+            }
             if fs::remove_file(path).is_ok() {
                 removed += 1;
             }
@@ -142,24 +171,39 @@ impl DebugLogger {
         if self.file.is_some() {
             return;
         }
+        if self
+            .open_retry_after
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return;
+        }
         if fs::create_dir_all(&self.logs_dir).is_err() {
+            self.open_retry_after = Some(Instant::now() + Duration::from_secs(30));
             return;
         }
         let path = self.logs_dir.join(format!("session_{}.log", self.session_tag));
-        let is_new = !path.exists();
-        if is_new {
+        let existed = path.exists();
+        if !existed {
             self.prune_old_logs();
         }
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-            if is_new {
-                let _ = f.write_all(b"\xEF\xBB\xBF");
-                self.bytes_written = 3;
-            } else {
-                self.bytes_written = f.metadata().map(|m| m.len()).unwrap_or(self.bytes_written);
+        match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if len == 0 {
+                    if f.write_all(b"\xEF\xBB\xBF").is_ok() {
+                        self.bytes_written = 3;
+                    }
+                } else {
+                    self.bytes_written = len;
+                }
+                self.capped = self.bytes_written >= MAX_SESSION_LOG_BYTES;
+                self.open_retry_after = None;
+                self.log_path = Some(path);
+                self.file = Some(f);
             }
-            self.capped = self.bytes_written >= MAX_SESSION_LOG_BYTES;
-            self.log_path = Some(path);
-            self.file = Some(f);
+            Err(_) => {
+                self.open_retry_after = Some(Instant::now() + Duration::from_secs(30));
+            }
         }
     }
 
@@ -178,9 +222,10 @@ impl DebugLogger {
                 return;
             }
             let st = unsafe { GetLocalTime() };
+            let clean = log_message(msg);
             let formatted = format!(
                 "[{:02}:{:02}:{:02}.{:03}] {}\n",
-                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg
+                st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, clean
             );
             let bytes = formatted.as_bytes();
             if f.write_all(bytes).is_ok() {
@@ -190,6 +235,9 @@ impl DebugLogger {
     }
 
     pub fn line_dedup(&mut self, msg: &str, min_interval: Duration) {
+        if !self.enabled || self.capped {
+            return;
+        }
         if let Some((ref prev, at)) = self.last_dedup {
             if prev == msg && at.elapsed() < min_interval {
                 return;
@@ -202,6 +250,7 @@ impl DebugLogger {
     /// Saves a compact 600x220 killfeed ROI PNG when a row fails or has low confidence (capped per session).
     pub fn save_roi_snapshot(&mut self, tag: &str, frame: &RoiFrame) -> Option<String> {
         if !self.enabled
+            || self.capped
             || !self.save_miss_frames
             || self.saved_frames >= MAX_SAVED_FRAMES_PER_SESSION
             || frame.width == 0
@@ -241,6 +290,14 @@ impl DebugLogger {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn errors_omit_local_and_network_paths() {
+        for path in [r"D:\folder with spaces\data.json", "D:/folder/file", r"\\server\share\file"] {
+            assert_eq!(log_message(&format!("read {path}: access denied")), "read <path>: access denied");
+        }
+        assert_eq!(log_message("frame=frames/miss.png\r\nok"), "frame=frames/miss.png  ok");
+    }
 
     #[test]
     fn save_roi_snapshot_enforces_total_frame_cap() {

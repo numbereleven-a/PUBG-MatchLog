@@ -273,8 +273,8 @@ fn is_safe_external_url(url: &str) -> bool {
     let allowed = trimmed == GITHUB_REPO_URL
         || trimmed == "https://developer.pubg.com/"
         || trimmed.starts_with("https://github.com/numbereleven-a/PUBG-MatchLog/")
-        || trimmed.starts_with("https://boosty.to/")
-        || trimmed.starts_with("https://t.me/");
+        || trimmed == "https://boosty.to/numbereleven"
+        || trimmed.starts_with("https://boosty.to/numbereleven/");
     allowed
         && !trimmed.contains('\\')
         && !trimmed.contains("..")
@@ -285,18 +285,20 @@ fn is_safe_external_url(url: &str) -> bool {
         })
 }
 
-fn log_path_label(path: &Path) -> String {
-    let mut parts: Vec<String> = path
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect();
-    if parts.len() > 2 {
-        parts = parts.split_off(parts.len() - 2);
+fn sanitize_ipc_log_text(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in s.chars().take(max_chars) {
+        if ch == '\r' || ch == '\n' || ch == '\t' {
+            out.push(' ');
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
     }
-    parts.join("/")
+    out
+}
+
+fn log_path_label(path: &Path) -> String {
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 struct KillOnCloseJob(windows::Win32::Foundation::HANDLE);
@@ -315,13 +317,14 @@ fn attach_kill_on_close_job() -> Option<KillOnCloseJob> {
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
         SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     };
     use windows::Win32::System::Threading::GetCurrentProcess;
     unsafe {
         let job = CreateJobObjectW(None, None).ok()?;
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         if SetInformationJobObject(
             job,
             JobObjectExtendedLimitInformation,
@@ -338,8 +341,11 @@ fn attach_kill_on_close_job() -> Option<KillOnCloseJob> {
     }
 }
 
+const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+
 fn open_safe_directory_in_explorer(dir: &Path) -> bool {
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
     use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
     if fs::create_dir_all(dir).is_err() || !dir.is_dir() {
         return false;
@@ -369,12 +375,14 @@ fn open_safe_directory_in_explorer(dir: &Path) -> bool {
     let win_dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
     Command::new(win_dir.join("explorer.exe"))
         .arg(&clean)
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .is_ok()
 }
 
 fn open_name_file(dir: &Path, file: &str) -> bool {
     use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::process::CommandExt;
     use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
     let mut buf = [0u16; 512];
     let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
@@ -382,7 +390,11 @@ fn open_name_file(dir: &Path, file: &str) -> bool {
         return false;
     }
     let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    Command::new(system.join("notepad.exe")).arg(dir.join(file)).spawn().is_ok()
+    Command::new(system.join("notepad.exe"))
+        .arg(dir.join(file))
+        .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
+        .spawn()
+        .is_ok()
 }
 
 fn focus_thread_dialog(tid: u32) {
@@ -513,12 +525,13 @@ fn main() {
             .filter(|v| v.is_finite() && *v > 0.0)
             .map(|v| v.clamp(0.5, 60.0))
             .unwrap_or(4.0);
-        let team_size = args
-            .iter()
-            .position(|a| a == "--team-size")
-            .and_then(|i| args.get(i + 1))
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(2);
+        let team_size = AppSettings::normalize_team_size(
+            args.iter()
+                .position(|a| a == "--team-size")
+                .and_then(|i| args.get(i + 1))
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(2),
+        );
         let debug_log = args.iter().any(|a| a == "--debug-log");
         let nicknames_dir = args
             .iter()
@@ -606,12 +619,15 @@ fn run_bench_video(
 
     let t0 = Instant::now();
     let mut frame_count = 0u64;
+    let mut last_alive_sec: Option<u64> = None;
 
     while let Some((ts_ms, full_frame)) = video.next_frame() {
         frame_count += 1;
-        let need_alive = frame_count % 4 == 1;
+        let cur_sec = ts_ms / 1000;
+        let need_alive = last_alive_sec.is_none_or(|s| cur_sec > s);
         let (alive_bar, frame) = full_frame.split_alive_and_killfeed_opt(need_alive);
         if need_alive {
+            last_alive_sec = Some(cur_sec);
             if let Some(ab) = alive_bar.as_ref() {
                 let alive = parse_alive_counter(ab, &ocr);
                 tracker.observe_hud(alive, alive.and_then(|_| parse_killed_counter(ab, &ocr)), ts_ms);
@@ -756,6 +772,11 @@ fn run_gui() -> Result<(), String> {
                     .status(StatusCode::OK)
                     .header("Content-Type", "text/html; charset=utf-8")
                     .header("Cache-Control", "no-store")
+                    .header("X-Content-Type-Options", "nosniff")
+                    .header(
+                        "Content-Security-Policy",
+                        "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src https://api.github.com; base-uri 'none'; object-src 'none'; frame-ancestors 'none'",
+                    )
                     .body(include_bytes!("../ui/index.html").to_vec().into())
                     .unwrap();
             }
@@ -766,12 +787,14 @@ fn run_gui() -> Result<(), String> {
                             .status(StatusCode::OK)
                             .header("Content-Type", "image/png")
                             .header("Cache-Control", "no-store")
+                            .header("X-Content-Type-Options", "nosniff")
                             .body(bytes.clone().into())
                             .unwrap();
                     }
                 }
                 return Response::builder()
                     .status(StatusCode::NOT_FOUND)
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(Vec::new().into())
                     .unwrap();
             }
@@ -779,6 +802,7 @@ fn run_gui() -> Result<(), String> {
             let Some(full_path) = resolve_safe_icon_path(&icons_dir_for_proto, rel) else {
                 return Response::builder()
                     .status(StatusCode::FORBIDDEN)
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(Vec::new().into())
                     .unwrap();
             };
@@ -787,10 +811,12 @@ fn run_gui() -> Result<(), String> {
                     .status(StatusCode::OK)
                     .header("Content-Type", "image/png")
                     .header("Cache-Control", "max-age=86400")
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(bytes.into())
                     .unwrap(),
                 Err(_) => Response::builder()
                     .status(StatusCode::NOT_FOUND)
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(Vec::new().into())
                     .unwrap(),
             }
@@ -891,11 +917,19 @@ fn run_gui() -> Result<(), String> {
                     let _ = apply_always_on_top(&window, true);
                 }
                 if let Some(path) = chosen {
-                    let sanitized = settings::sanitize_safe_path(&path.to_string_lossy());
-                    key_file = sanitized.clone();
-                    if let Some(c) = &sync_cancel { c.store(true, Ordering::Relaxed); }
-                    next_sync = 0;
-                    let _ = cmd_tx.send(WorkerCmd::SetKeyFile(sanitized));
+                    let raw = path.to_string_lossy();
+                    let sanitized = settings::sanitize_safe_path(&raw);
+                    if !raw.trim().is_empty() && sanitized.is_empty() {
+                        let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
+                            "archive_error",
+                            "Unsupported network or invalid path".to_string(),
+                        )));
+                    } else {
+                        key_file = sanitized.clone();
+                        if let Some(c) = &sync_cancel { c.store(true, Ordering::Relaxed); }
+                        next_sync = 0;
+                        let _ = cmd_tx.send(WorkerCmd::SetKeyFile(sanitized));
+                    }
                 }
             }
             Event::UserEvent(UserEvent::Imported(result)) => {
@@ -991,11 +1025,19 @@ fn run_gui() -> Result<(), String> {
                     let _ = apply_always_on_top(&window, true);
                 }
                 if let Some(dir) = maybe_dir {
-                    let sanitized = settings::sanitize_safe_path(&dir.to_string_lossy());
-                    let mut tmp = AppSettings::default();
-                    tmp.archive_dir = sanitized.clone();
-                    last_archive_dir = resolve_archive_dir(&base_dir, &tmp);
-                    let _ = cmd_tx.send(WorkerCmd::SetArchiveDir(PathBuf::from(sanitized)));
+                    let raw = dir.to_string_lossy();
+                    let sanitized = settings::sanitize_safe_path(&raw);
+                    if !raw.trim().is_empty() && sanitized.is_empty() {
+                        let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
+                            "archive_error",
+                            "Unsupported network or invalid folder path".to_string(),
+                        )));
+                    } else {
+                        let mut tmp = AppSettings::default();
+                        tmp.archive_dir = sanitized.clone();
+                        last_archive_dir = resolve_archive_dir(&base_dir, &tmp);
+                        let _ = cmd_tx.send(WorkerCmd::SetArchiveDir(PathBuf::from(sanitized)));
+                    }
                 }
             }
             Event::UserEvent(UserEvent::IpcMessage(raw)) => {
@@ -1012,7 +1054,8 @@ fn run_gui() -> Result<(), String> {
                             }
                         }
                         "js_error" => {
-                            let txt = msg.msg.unwrap_or_else(|| "unknown".into());
+                            let raw_txt = msg.msg.unwrap_or_else(|| "unknown".into());
+                            let txt = sanitize_ipc_log_text(&raw_txt, 512);
                             let _ = cmd_tx.send(WorkerCmd::LogLine(format!("UI_JS_ERROR: {txt}")));
                         }
                         "open_names" => {
@@ -1100,8 +1143,9 @@ fn run_gui() -> Result<(), String> {
                             if let Some(m) = msg.mode {
                                 let rev = msg.settings_rev.unwrap_or(0);
                                 last_settings_rev = last_settings_rev.max(rev);
+                                let safe_m = sanitize_ipc_log_text(&m, 32);
                                 let _ = cmd_tx.send(WorkerCmd::LogLine(format!(
-                                    "IPC_RX cmd=set_mode mode={m}"
+                                    "IPC_RX cmd=set_mode mode={safe_m}"
                                 )));
                                 let _ = cmd_tx.send(WorkerCmd::SetMode {
                                     mode: m,
@@ -1143,7 +1187,6 @@ fn run_gui() -> Result<(), String> {
                                     .is_some_and(|r| r <= last_settings_rev);
                                 if stale_topmost {
                                     s.always_on_top = always_on_top;
-                                    last_settings_rev = last_settings_rev.saturating_add(1);
                                 } else {
                                     let rev = msg.settings_rev.unwrap_or(0);
                                     last_settings_rev = last_settings_rev.max(rev);
@@ -1611,21 +1654,23 @@ fn handle_match_watermark(
         || tracker.current_match_id.as_deref() == Some(&wm.match_id)
     {
         wm.player_nick.as_deref().is_some_and(|n| tracker.set_detected_my_nick(n))
-    } else if let Some(candidate) = tracker.proposed_match.as_mut()
-        .filter(|c| c.current_match_id.as_ref() == Some(&wm.match_id))
-    {
+    } else if tracker.capture_match().current_match_id.as_ref() == Some(&wm.match_id) {
+        let candidate = tracker.capture_match_mut();
         let alive_changed = candidate.confirm_current_alive();
         wm.player_nick.as_deref().is_some_and(|n| candidate.set_detected_my_nick(n)) || alive_changed
     } else {
         false
     };
 
-    let had_new_alert = tracker.proposed_match.is_some();
+    let proposed_before = tracker.proposed_id().map(str::to_owned);
     match tracker.observe_match_id(&wm.match_id) {
-        MatchIdTransition::None => (
-            player_changed || hud_before != tracker.hud_alive || (had_new_alert && tracker.proposed_match.is_none()),
-            None,
-        ),
+        MatchIdTransition::None => {
+            let changed = proposed_before.as_deref() != tracker.proposed_id();
+            if changed {
+                parser.clear_cache();
+            }
+            (player_changed || hud_before != tracker.hud_alive || changed, None)
+        }
         MatchIdTransition::Bound(id) => {
             let mut toast = None;
             if manually_reset_match_id.as_deref() == Some(id.as_str()) {
@@ -1762,26 +1807,50 @@ fn handle_match_watermark(
             (true, toast)
         }
         MatchIdTransition::NewMatch { prev, next } => {
-            if tracker.proposed_id().is_some_and(|id| id != next) {
-                tracker.keep_current_match();
-            }
             if settings.match_id_reset_mode != "auto" {
                 if tracker.dismissed_new_match_id.as_deref() == Some(next.as_str()) {
                     return (tracker.confirm_current_alive() || player_changed, None);
                 }
-                if tracker.proposed_match.is_none() {
-                    let candidate = tracker.new_match(next.clone(), wm.player_nick);
-                    tracker.proposed_match = Some(Box::new(candidate));
-                    tracker.dismissed_new_match_id = None;
-                    parser.clear_cache();
-                    logger.line(&format!(
-                        "MATCH_NEW_ID_DETECTED prev={prev} next={next} (manual reset mode)"
-                    ));
-                    return (true, None);
+                let mut active = tracker;
+                loop {
+                    if active.current_match_id.as_ref() == Some(&next) {
+                        if active.proposed_match.as_ref().is_some_and(|p| p.proposed_match.is_none()) {
+                            active.keep_current_match();
+                            parser.clear_cache();
+                            return (true, None);
+                        }
+                        return (player_changed, None);
+                    }
+                    match active.proposed_match {
+                        Some(ref mut later) => active = later,
+                        None => break,
+                    }
                 }
-                return (player_changed, None);
+                let mut candidate = active.new_match(next.clone(), wm.player_nick);
+                candidate.use_absolute_ts = !is_live_mode;
+                active.proposed_match = Some(Box::new(candidate));
+                active.dismissed_new_match_id = None;
+                parser.clear_cache();
+                logger.line(&format!("MATCH_NEW_ID_DETECTED prev={prev} next={next} (manual reset mode)"));
+                return (true, None);
             }
-            apply_switch_to_new_match(
+
+            // Switching to auto with outstanding prompts accepts them in order.
+            let mut prev_id = prev;
+            let mut switch_toast = None;
+            while let Some(proposed_id) = tracker.proposed_id().map(str::to_owned) {
+                if proposed_id == next {
+                    break;
+                }
+                let (_, toast) = apply_switch_to_new_match(
+                    tracker, parser, settings, base_dir, archive_dir, pending_session,
+                    manually_reset_match_id, unsaved_archive_backups, is_live_mode,
+                    logical_now_ms, &prev_id, &proposed_id, None, logger,
+                );
+                switch_toast = toast.or(switch_toast);
+                prev_id = proposed_id;
+            }
+            let (switched, t2) = apply_switch_to_new_match(
                 tracker,
                 parser,
                 settings,
@@ -1792,11 +1861,12 @@ fn handle_match_watermark(
                 unsaved_archive_backups,
                 is_live_mode,
                 logical_now_ms,
-                &prev,
+                &prev_id,
                 &next,
                 wm.player_nick,
                 logger,
-            )
+            );
+            (switched, t2.or(switch_toast))
         }
     }
 }
@@ -1854,6 +1924,7 @@ fn apply_switch_to_new_match(
     } else {
         *tracker = tracker.new_match(next.to_string(), nick);
     }
+    tracker.use_absolute_ts = !is_live_mode;
 
     if is_live_mode && settings.archive_matches_enabled {
         if let Some(rec) = unsaved_archive_backups
@@ -1903,13 +1974,14 @@ fn process_live_capture_step(
 ) -> (bool, Option<ToastNotice>) {
     let mut changed = false;
     let mut toast = None;
-    let hud_interval = if tracker.proposed_match.as_deref().unwrap_or(tracker).squad_needs_retry() {
+    let hud_interval = if tracker.capture_match().squad_needs_retry() {
         Duration::from_secs(3)
     } else {
         Duration::from_secs(45)
     };
     let want_hud = elapsed_at_least(*last_live_hud_scan, hud_interval);
-    let mid_interval = if tracker.current_match_id.is_none() || tracker.in_lobby() {
+    let in_lobby_any = tracker.capture_match().in_lobby();
+    let mid_interval = if tracker.current_match_id.is_none() || in_lobby_any {
         Duration::from_secs(2)
     } else {
         Duration::from_secs(5)
@@ -1948,10 +2020,7 @@ fn process_live_capture_step(
                     tracker.observe_match_id("");
                 }
             }
-            let tracker = match &mut tracker.proposed_match {
-                Some(candidate) => candidate.as_mut(),
-                None => tracker,
-            };
+            let tracker = tracker.capture_match_mut();
             if let Some(hud) = batch.squad_hud {
                 *last_live_hud_scan = Some(Instant::now());
                 let slots = parse_bottom_left_squad_hud(&hud, ocr);
@@ -1973,7 +2042,7 @@ fn process_live_capture_step(
                         let was_lobby = tracker.in_lobby();
                         let toolbar = alive.is_none() && crate::parser::lobby_toolbar_visible(&full_frame);
                         if tracker.observe_lobby(toolbar) {
-                            if tracker.has_match_data() {
+                            if tracker.has_match_data() && toast.is_none() {
                                 toast = Some(ToastNotice::warn("lobby_observed"));
                             }
                             parser.clear_cache();
@@ -1984,8 +2053,10 @@ fn process_live_capture_step(
                         }
                         let before = tracker.observed_alive();
                         if tracker.observe_hud(alive, alive.and_then(|_| parse_killed_counter(ab, ocr)), now_ms) {
-                            if tracker.current_match_id.is_some()
-                                && before.zip(tracker.observed_alive()).is_some_and(|(a, b)| b >= a.saturating_add(5)) {
+                            if toast.is_none()
+                                && tracker.current_match_id.is_some()
+                                && before.zip(tracker.observed_alive()).is_some_and(|(a, b)| b >= a.saturating_add(5))
+                            {
                                 toast = Some(ToastNotice::warn("alive_jump"));
                             }
                             logger.line(&format!("HUD_ALIVE={:?} KILLED={:?}", tracker.observed_alive(), tracker.hud_killed));
@@ -2328,6 +2399,7 @@ fn worker_loop(
                         | WorkerCmd::SetArchiveDir(_)
                         | WorkerCmd::SetKeyFile(_)
                         | WorkerCmd::Reset
+                        | WorkerCmd::SaveMatchNow { .. }
                         | WorkerCmd::SetMatchOutcome { .. }
                         | WorkerCmd::DeleteMatchRecord { .. }
                 )
@@ -2412,6 +2484,7 @@ fn worker_loop(
                                 );
                             }
                         }
+                        let mut archive_failed = false;
                         if settings.archive_matches_enabled && !tracker.events.is_empty() {
                             match save_match_record(&archive_dir, &tracker, now_unix_ms()) {
                                 Ok(saved) => {
@@ -2433,6 +2506,7 @@ fn worker_loop(
                                         continue;
                                     }
                                     logger.line(&format!("ARCHIVE_SAVE_ERR_RESET {e}"));
+                                    archive_failed = true;
                                     let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
                                         "archive_error",
                                         e,
@@ -2453,7 +2527,9 @@ fn worker_loop(
                         last_live_hud_scan = None;
                         last_match_id_scan = None;
                         logger.line("MATCH_RESET by user");
-                        let _ = proxy.send_event(UserEvent::Toast(ToastNotice::ok("match_reset")));
+                        if !archive_failed {
+                            let _ = proxy.send_event(UserEvent::Toast(ToastNotice::ok("match_reset")));
+                        }
                         force_push = true;
                     }
                 }
@@ -2655,8 +2731,10 @@ fn worker_loop(
                             }
                         }
                     }
-                    let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                    let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                    if !shutting_down {
+                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
+                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                    }
                 }
                 WorkerCmd::LoadAnalytics {
                     period_days,
@@ -2683,8 +2761,10 @@ fn worker_loop(
                             }
                         }
                     }
-                    let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                    let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                    if !shutting_down {
+                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
+                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                    }
                 }
                 WorkerCmd::GetMatchDetail { date, match_id } => {
                     let mut rec = load_match_detail(&archive_dir, &date, &match_id);
@@ -2940,9 +3020,8 @@ fn worker_loop(
                             }
                             if let Some(mid_frame) = probe_video_match_id(&path, 2) {
                                 if let Some(wm) = parse_bottom_right_match_id(&mid_frame, &ocr) {
-                                    // Video test starts directly with first probe read
-                                    tracker.current_match_id = Some(wm.match_id.clone());
-                                    tracker.match_status = "active".to_string();
+                                    // As in live mode, wait for a second probe before binding the ID.
+                                    tracker.observe_match_id(&wm.match_id);
                                     if let Some(n) = wm.player_nick.as_deref() {
                                         tracker.set_detected_my_nick(n);
                                     }
@@ -2961,7 +3040,7 @@ fn worker_loop(
                             video_wall_anchor = Instant::now();
                             video_ts_anchor_ms = 0;
                             last_video_hud_probe_sec = Some(2);
-                            last_video_mid_probe_sec = Some(2);
+                            last_video_mid_probe_sec = None;
                             video_hud_probe_misses = 0;
                             video_mid_probe_misses = 0;
                             last_video_alive_sec = None;
@@ -3065,14 +3144,12 @@ fn worker_loop(
                                     let probe_at = start_sec.saturating_add(1);
                                     if let Some(mid_f) = probe_video_match_id(&path, probe_at) {
                                         if let Some(wm) = parse_bottom_right_match_id(&mid_f, &ocr) {
-                                            tracker.current_match_id = Some(wm.match_id.clone());
-                                            tracker.match_status = "active".to_string();
+                                            tracker.observe_match_id(&wm.match_id);
                                             if let Some(n) = wm.player_nick.as_deref() {
                                                 tracker.set_detected_my_nick(n);
                                             }
                                         }
                                     }
-                                    last_video_mid_probe_sec = Some(probe_at);
                                 }
                                 video = Some(v);
                                 mode = "video".to_string();
@@ -3219,8 +3296,9 @@ fn worker_loop(
                         let need_alive = last_video_alive_sec.map(|s| cur_sec > s).unwrap_or(true);
                         let (alive_bar, frame) = full_frame.split_alive_and_killfeed_opt(need_alive);
 
+                        let in_lobby_any = tracker.capture_match().in_lobby();
                         let mid_probe_step = if tracker.current_match_id.is_some() {
-                            if tracker.in_lobby() { 2u64 } else { 5u64 }
+                            if in_lobby_any { 2u64 } else { 5u64 }
                         } else {
                             match video_mid_probe_misses {
                                 0..=1 => 5u64,
@@ -3269,10 +3347,7 @@ fn worker_loop(
                             }
                         }
 
-                        let active_tracker = match &mut tracker.proposed_match {
-                            Some(candidate) => candidate.as_mut(),
-                            None => &mut tracker,
-                        };
+                        let active_tracker = tracker.capture_match_mut();
 
                         if need_alive {
                             last_video_alive_sec = Some(cur_sec);
@@ -3311,14 +3386,17 @@ fn worker_loop(
                             }
                         }
 
-                        let hud_probe_step = match video_hud_probe_misses {
-                            0..=1 => 5u64,
-                            2..=3 => 15,
-                            4..=5 => 30,
-                            _ => 60,
+                        let hud_probe_step = if active_tracker.squad_needs_retry() {
+                            match video_hud_probe_misses {
+                                0..=1 => 5u64,
+                                2..=3 => 15,
+                                4..=5 => 30,
+                                _ => 60,
+                            }
+                        } else {
+                            45
                         };
-                        if active_tracker.squad_needs_retry()
-                            && last_video_hud_probe_sec
+                        if last_video_hud_probe_sec
                                 .map(|last| cur_sec >= last.saturating_add(hud_probe_step))
                                 .unwrap_or(true)
                         {
@@ -3438,15 +3516,21 @@ fn worker_loop(
         };
 
         if mode != "video" {
+            let buffering_proposed = tracker.proposed_match.is_some();
             session_dirty |= changed;
-            archive_dirty |= changed;
+            if !buffering_proposed {
+                archive_dirty |= changed;
+            }
             // Even an unchanged kill or finish gains badge votes for crash recovery.
-            // Only knocks need their visibility extended in the canonical archive.
-            let capture_tracker = tracker.proposed_match.as_deref().unwrap_or(&tracker);
+            // Only knocks need their visibility extended in the canonical archive,
+            // and never rewrite Match A's archive while Match B is buffered in proposed_match.
+            let capture_tracker = tracker.capture_match();
             for event in capture_tracker.events.iter().rev().take(40) {
                 if event.last_seen_ms == Some(logical_now_ms) {
                     session_dirty = true;
-                    archive_dirty |= event.action == "knock";
+                    if !buffering_proposed {
+                        archive_dirty |= event.action == "knock";
+                    }
                 }
             }
         }
@@ -4047,7 +4131,9 @@ mod tests {
     fn external_url_validator_rejects_shell_and_whitespace() {
         assert!(is_safe_external_url("https://github.com/numbereleven-a/PUBG-MatchLog"));
         assert!(is_safe_external_url("https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest"));
-        assert!(is_safe_external_url("https://boosty.to/example"));
+        assert!(is_safe_external_url("https://boosty.to/numbereleven"));
+        assert!(!is_safe_external_url("https://boosty.to/example"));
+        assert!(!is_safe_external_url("https://t.me/foo"));
         assert!(!is_safe_external_url("https://t.me/foo %COMSPEC%"));
         assert!(!is_safe_external_url("https://t.me/foo%20bar"));
         assert!(!is_safe_external_url("https://evil.example.com/"));
@@ -4259,6 +4345,116 @@ mod tests {
         assert!(live_tracker_matches_archive(&prev, &bound_date, "abc123"));
         assert!(!live_tracker_matches_archive(&prev, &bound_date, "zzz999"));
         assert!(!live_tracker_matches_archive(&empty_live, &bound_date, "abc123"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn manual_reset_keeps_rounds_separate_until_acceptance() {
+        let root = std::env::temp_dir().join(format!(
+            "pubg_matchlog_3rd_match_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let archive_dir = root.join("matches");
+        fs::create_dir_all(&root).unwrap();
+
+        let settings = AppSettings {
+            match_id_reset_mode: "manual".into(),
+            archive_matches_enabled: false,
+            ..AppSettings::default()
+        };
+        let mut tracker = MatchTracker::new(2);
+        let mut parser = FrameParser::new();
+        let mut pending_session = None;
+        let mut manually_reset_match_id = None;
+        let mut unsaved_backup = ArchiveBackups::default();
+        let mut logger = DebugLogger::new(&root, false, false);
+        let wm = |id: &str| MatchWatermark {
+            player_nick: Some("LocalHero".into()),
+            game_version: "2612.1.1.47".into(),
+            match_id: id.into(),
+        };
+
+        // Match A
+        for ts in [1_000, 2_000] {
+            handle_match_watermark(
+                &mut tracker, &mut parser, &settings, &root, &archive_dir,
+                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                true, ts, wm("aaa111"), &mut logger,
+            );
+        }
+        let ra = make_row(1, "LocalHero", 5, "VictimA");
+        tracker.ingest_frame(std::slice::from_ref(&ra), 2_250);
+        tracker.ingest_frame(&[ra], 2_500);
+
+        // Match B proposed with its own event (not accepted by user)
+        for ts in [5_000, 6_000] {
+            handle_match_watermark(
+                &mut tracker, &mut parser, &settings, &root, &archive_dir,
+                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                true, ts, wm("bbb222"), &mut logger,
+            );
+        }
+        let rb = make_row(1, "LocalHero", 7, "VictimB");
+        tracker.ingest_frame(std::slice::from_ref(&rb), 6_250);
+        tracker.ingest_frame(&[rb], 6_500);
+
+        for ts in [7_000, 8_000] {
+            handle_match_watermark(
+                &mut tracker, &mut parser, &settings, &root, &archive_dir,
+                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                true, ts, wm("bbb223"), &mut logger,
+            );
+        }
+        assert_eq!(tracker.capture_match().current_match_id.as_deref(), Some("bbb222"));
+        for ts in [10_000, 11_000] {
+            handle_match_watermark(
+                &mut tracker, &mut parser, &settings, &root, &archive_dir,
+                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                true, ts, wm("ccc333"), &mut logger,
+            );
+        }
+        // A single stale read must not fold the pending rounds into A.
+        tracker.observe_match_id("aaa111");
+        assert_eq!(tracker.proposed_id(), Some("bbb222"));
+        // A confirmed return to the immediate parent retracts only the last prompt.
+        for (ts, id) in [(11050, "bbb222"), (11100, "bbb222"), (11150, "ccc333"), (11200, "ccc333")] {
+            handle_match_watermark(
+                &mut tracker, &mut parser, &settings, &root, &archive_dir,
+                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                true, ts, wm(id), &mut logger,
+            );
+            if ts == 11100 {
+                assert_eq!(tracker.capture_match().current_match_id.as_deref(), Some("bbb222"));
+            }
+        }
+        let rc = make_row(2, "ThirdHero", 6, "VictimC");
+        for at in [11_250, 11_500] {
+            tracker.ingest_frame(std::slice::from_ref(&rc), at);
+        }
+        save_session_state(&root, &tracker).unwrap();
+        tracker = MatchTracker::new(2);
+        tracker.restore_from_session(&load_session_state(&root).unwrap());
+        assert_eq!(tracker.current_match_id.as_deref(), Some("aaa111"));
+        assert_eq!(tracker.events[0].victim_name, "VictimA");
+        assert_eq!(tracker.proposed_id(), Some("bbb222"));
+        assert_eq!(tracker.capture_match().events[0].victim_name, "VictimC");
+        assert!(find_archived_match(&archive_dir, "aaa111").is_none());
+        let settings = AppSettings { archive_matches_enabled: true, ..settings };
+        apply_switch_to_new_match(
+            &mut tracker, &mut parser, &settings, &root, &archive_dir,
+            &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+            true, 12_000, "aaa111", "bbb222", None, &mut logger,
+        );
+        assert_eq!(tracker.current_match_id.as_deref(), Some("bbb222"));
+        assert_eq!(tracker.proposed_id(), Some("ccc333"));
+        assert_eq!(tracker.events.len(), 1);
+        assert_eq!(tracker.events[0].victim_name, "VictimB");
+        let archived_a = find_archived_match(&archive_dir, "aaa111").expect("Match A must be archived");
+        assert_eq!(archived_a.events.len(), 1);
+        assert_eq!(archived_a.events[0].victim_name, "VictimA");
 
         let _ = fs::remove_dir_all(&root);
     }

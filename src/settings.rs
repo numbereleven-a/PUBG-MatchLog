@@ -171,16 +171,30 @@ impl AppSettings {
 
     pub fn load(base_dir: &Path) -> Self {
         let path = base_dir.join("settings.json");
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => {
-                if e.kind() != std::io::ErrorKind::NotFound
-                    && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
-                {
-                    let _ = fs::copy(&path, base_dir.join("settings.json.corrupt"));
+        let mut raw = None;
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::read_to_string(&path) {
+                Ok(s) => {
+                    raw = Some(s);
+                    break;
                 }
-                return Self::default();
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < 4 {
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                }
             }
+        }
+        let Some(raw) = raw else {
+            if last_err.is_some()
+                && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
+            {
+                let _ = fs::copy(&path, base_dir.join("settings.json.corrupt"));
+            }
+            return Self::default();
         };
         let clean = raw.trim_start_matches('\u{FEFF}');
         let mut s: Self = match serde_json::from_str(clean) {
@@ -239,7 +253,10 @@ impl AppSettings {
             self.match_id_reset_mode = "manual".to_string();
         }
         self.watch_interval_secs = self.watch_interval_secs.clamp(1, 3600);
-        if !crate::nicknames::valid(&self.auto_sync_player) {
+        let cleaned_sync = crate::nicknames::bare(self.auto_sync_player.trim()).to_string();
+        if crate::nicknames::valid(&cleaned_sync) {
+            self.auto_sync_player = cleaned_sync;
+        } else {
             self.auto_sync_player.clear();
         }
         self.match_alert_pulse_period_ms = self.match_alert_pulse_period_ms.clamp(600, 3000);

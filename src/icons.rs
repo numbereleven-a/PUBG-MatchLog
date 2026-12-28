@@ -312,7 +312,21 @@ impl IconBank {
     ) -> Option<(u8, f32, [u8; 3])> {
         let bw = bw.clamp(14, 24);
         let bh = bh.clamp(12, 18);
-        if x0 + bw > img_w || ((y0 + bh - 1) * img_w + x0 + bw - 1) * 3 + 2 >= rgb.len() {
+        let Some(x_end) = x0.checked_add(bw) else {
+            return None;
+        };
+        let Some(y_end) = y0.checked_add(bh) else {
+            return None;
+        };
+        let Some(last_byte) = (y_end - 1)
+            .checked_mul(img_w)
+            .and_then(|r| r.checked_add(x_end - 1))
+            .and_then(|p| p.checked_mul(3))
+            .and_then(|b| b.checked_add(2))
+        else {
+            return None;
+        };
+        if x_end > img_w || last_byte >= rgb.len() {
             return None;
         }
         // 1. Estimate solid badge fill RGB from the inner border ring (digits never touch edges;
@@ -756,25 +770,25 @@ impl IconBank {
         if h < 16
             || h < min_tmpl_h
             || w < self.dbno.w
-            || search_x_max <= search_x_min + 24
-            || map.len() < w.saturating_mul(h)
+            || search_x_max <= search_x_min.saturating_add(24)
+            || w.checked_mul(h).is_none_or(|n| map.len() < n)
         {
             return None;
         }
-        let mut ps = vec![0.0f32; w + 1];
-        let mut ps2 = vec![0.0f32; w + 1];
+        let mut ps = vec![0.0f64; w + 1];
+        let mut ps2 = vec![0.0f64; w + 1];
         for x in 0..w {
-            let mut cs = 0.0f32;
-            let mut cs2 = 0.0f32;
+            let mut cs = 0.0f64;
+            let mut cs2 = 0.0f64;
             for y in 0..self.dbno.h {
-                let v = map[y * w + x];
+                let v = map[y * w + x] as f64;
                 cs += v;
                 cs2 += v * v;
             }
             ps[x + 1] = ps[x] + cs;
             ps2[x + 1] = ps2[x] + cs2;
         }
-        let db_n = (self.dbno.w * self.dbno.h) as f32;
+        let db_n = (self.dbno.w * self.dbno.h) as f64;
         let mut best_score = 0.0f32;
         let mut best_x = 0usize;
         let max_dx = search_x_max.min(w - self.dbno.w);
@@ -784,7 +798,9 @@ impl IconBank {
                 let mean = s_sum / db_n;
                 let energy = ((ps2[x + self.dbno.w] - ps2[x]) - db_n * mean * mean).max(0.0);
                 if energy >= 1e-4 {
-                    let s = self.dbno.ncc_at_with_stats(map, w, x, 0, mean, energy);
+                    let s = self
+                        .dbno
+                        .ncc_at_with_stats(map, w, x, 0, mean as f32, energy as f32);
                     if s > best_score {
                         best_score = s;
                         best_x = x;
@@ -821,22 +837,22 @@ impl IconBank {
         if h < 16
             || h < min_tmpl_h
             || w < min_tmpl_w
-            || search_x_max <= search_x_min + 24
-            || kill_map.len() < w.saturating_mul(h)
-            || knock_map.len() < w.saturating_mul(h)
+            || search_x_max <= search_x_min.saturating_add(24)
+            || w.checked_mul(h)
+                .is_none_or(|n| kill_map.len() < n || knock_map.len() < n)
         {
             return None;
         }
 
-        // Precompute 1D column prefix sums for O(1) window mean & energy pruning
-        let build_prefix = |map: &[f32], rows: usize| -> (Vec<f32>, Vec<f32>) {
-            let mut ps = vec![0.0f32; w + 1];
-            let mut ps2 = vec![0.0f32; w + 1];
+        // Precompute 1D column prefix sums in f64 to avoid catastrophic cancellation on bright low-contrast strips
+        let build_prefix = |map: &[f32], rows: usize| -> (Vec<f64>, Vec<f64>) {
+            let mut ps = vec![0.0f64; w + 1];
+            let mut ps2 = vec![0.0f64; w + 1];
             for x in 0..w {
-                let mut cs = 0.0f32;
-                let mut cs2 = 0.0f32;
+                let mut cs = 0.0f64;
+                let mut cs2 = 0.0f64;
                 for y in 0..rows {
-                    let v = map[y * w + x];
+                    let v = map[y * w + x] as f64;
                     cs += v;
                     cs2 += v * v;
                 }
@@ -847,7 +863,7 @@ impl IconBank {
         };
 
         let (k_ps, k_ps2) = build_prefix(kill_map, self.kill_x.h);
-        let kx_n = (self.kill_x.w * self.kill_x.h) as f32;
+        let kx_n = (self.kill_x.w * self.kill_x.h) as f64;
 
         // 1. Scan for bold X kill icon (14x16) on bright kill_map
         let mut best_kill_score = 0.0f32;
@@ -864,7 +880,9 @@ impl IconBank {
             if energy < 1e-4 {
                 continue;
             }
-            let sc = self.kill_x.ncc_at_with_stats(kill_map, w, x, 0, mean, energy);
+            let sc = self
+                .kill_x
+                .ncc_at_with_stats(kill_map, w, x, 0, mean as f32, energy as f32);
             if sc > best_kill_score {
                 best_kill_score = sc;
                 best_kill_x = x;
@@ -902,7 +920,7 @@ impl IconBank {
         } else {
             build_prefix(kill_map, self.dbno.h)
         };
-        let db_n = (self.dbno.w * self.dbno.h) as f32;
+        let db_n = (self.dbno.w * self.dbno.h) as f64;
         let mut best_dbno_score = 0.0f32;
         let mut best_dbno_x = 0usize;
         let mut used_kill_map = false;
@@ -913,7 +931,14 @@ impl IconBank {
                 let mean = s1_sum / db_n;
                 let energy = ((n_ps2[x + self.dbno.w] - n_ps2[x]) - db_n * mean * mean).max(0.0);
                 if energy >= 1e-4 {
-                    let s1 = self.dbno.ncc_at_with_stats(knock_map, w, x, 0, mean, energy);
+                    let s1 = self.dbno.ncc_at_with_stats(
+                        knock_map,
+                        w,
+                        x,
+                        0,
+                        mean as f32,
+                        energy as f32,
+                    );
                     if s1 > best_dbno_score {
                         best_dbno_score = s1;
                         best_dbno_x = x;
@@ -926,7 +951,14 @@ impl IconBank {
                 let mean = s2_sum / db_n;
                 let energy = ((kd_ps2[x + self.dbno.w] - kd_ps2[x]) - db_n * mean * mean).max(0.0);
                 if energy >= 1e-4 {
-                    let s2 = self.dbno.ncc_at_with_stats(kill_map, w, x, 0, mean, energy);
+                    let s2 = self.dbno.ncc_at_with_stats(
+                        kill_map,
+                        w,
+                        x,
+                        0,
+                        mean as f32,
+                        energy as f32,
+                    );
                     if s2 > best_dbno_score {
                         best_dbno_score = s2;
                         best_dbno_x = x;
@@ -1532,5 +1564,22 @@ mod tests {
         assert_eq!(resize_area(&[1.0; 2], 4, 4, 2, 2), vec![0.0; 4]);
         assert_eq!(resize_bilinear(&[1.0; 2], 4, 4, 2, 2), vec![0.0; 4]);
         assert_eq!(bank.find_headshot_left_of(&[0.0; 8], 64, 40), (false, 40));
+    }
+
+    #[test]
+    fn status_and_dbno_ncc_resist_bright_gradient_cancellation() {
+        let assets = resolve_assets_dir().unwrap();
+        let bank = IconBank::load(&assets).unwrap();
+        let w = 200usize;
+        let h = 16usize;
+        // Bright, gentle gradient that triggered f32 sum(x^2) - n*mean^2 cancellation -> NCC > 1.0
+        let mut strip = vec![0.0f32; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                strip[y * w + x] = 0.90 + 0.04 * (x as f32 / w as f32) + 0.005 * (y as f32 / h as f32);
+            }
+        }
+        assert!(bank.find_status_icon(&strip, &strip, w, h, 20, 180).is_none());
+        assert!(bank.find_dbno_icon(&strip, w, h, 20, 180).is_none());
     }
 }

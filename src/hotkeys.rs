@@ -132,7 +132,7 @@ impl HotkeyManager {
             let tid = GetCurrentThreadId();
             let mut suspended = false;
 
-            apply_registrations(&b_clone, &s_clone);
+            apply_registrations(&b_clone, &s_clone, true);
             let _ = tid_tx.send(tid);
 
             while GetMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0).0 > 0 {
@@ -143,9 +143,7 @@ impl HotkeyManager {
                         }
                     }
                 } else if msg.message == WM_RELOAD_HOTKEYS {
-                    if !suspended {
-                        apply_registrations(&b_clone, &s_clone);
-                    }
+                    apply_registrations(&b_clone, &s_clone, !suspended);
                     let seq = msg.lParam.0 as u64;
                     let (lock, cvar) = &*sync_clone;
                     if let Ok(mut state) = lock.lock() {
@@ -159,7 +157,7 @@ impl HotkeyManager {
                         if suspended {
                             unregister_all();
                         } else {
-                            apply_registrations(&b_clone, &s_clone);
+                            apply_registrations(&b_clone, &s_clone, true);
                         }
                     }
                     let seq = msg.lParam.0 as u64;
@@ -172,6 +170,11 @@ impl HotkeyManager {
             }
 
             unregister_all();
+            let (lock, cvar) = &*sync_clone;
+            if let Ok(mut state) = lock.lock() {
+                state.1 = state.0;
+                cvar.notify_all();
+            }
         });
 
         let thread_id = tid_rx.recv().unwrap_or(0);
@@ -246,13 +249,20 @@ impl HotkeyManager {
     pub fn shutdown(&self) {
         let taken = self.thread.lock().ok().and_then(|mut g| g.take());
         if let Some((tid, handle)) = taken {
+            let mut posted = false;
             if tid != 0 {
-                unsafe {
-                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                for attempt in 0..3 {
+                    if unsafe { PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0)).is_ok() } {
+                        posted = true;
+                        break;
+                    }
+                    if attempt < 2 {
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
             }
             let current_tid = unsafe { GetCurrentThreadId() };
-            if current_tid != tid {
+            if posted && current_tid != tid {
                 let _ = handle.join();
             }
         }
@@ -287,8 +297,11 @@ unsafe fn unregister_all() {
 unsafe fn apply_registrations(
     bindings: &Arc<Mutex<HotkeyBindings>>,
     status_arc: &Arc<Mutex<HotkeyStatus>>,
+    register: bool,
 ) {
-    unregister_all();
+    if register {
+        unregister_all();
+    }
     let cfg = bindings
         .lock()
         .map(|g| g.clone())
@@ -322,6 +335,10 @@ unsafe fn apply_registrations(
         }
         match parse_hotkey(trimmed) {
             Some((mods, vk)) => {
+                if !register {
+                    st.ok.insert(label.to_string(), true);
+                    continue;
+                }
                 let res = RegisterHotKey(
                     HWND(std::ptr::null_mut()),
                     id,

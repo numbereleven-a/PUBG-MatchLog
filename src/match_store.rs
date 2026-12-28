@@ -27,6 +27,8 @@ pub struct SessionState {
     pub archive_key: Option<String>,
     pub date: String,
     pub started_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_bind_started_unix: Option<u64>,
     pub updated_at_unix: u64,
     pub team_size: usize,
     pub my_nick: Option<String>,
@@ -280,6 +282,7 @@ impl SessionState {
             archive_key: tracker.archive_key.clone(),
             date: unix_to_local_ymd(started),
             started_at_unix: started,
+            pre_bind_started_unix: tracker.pre_bind_started_unix,
             updated_at_unix: now,
             team_size: tracker.team_size,
             my_nick: tracker.primary_my_nick(),
@@ -398,6 +401,63 @@ fn existing_match_record_path(archive_dir: &Path, date: &str, match_id: &str) ->
     }
 }
 
+struct Attribution {
+    atk_is_me: bool,
+    vic_is_me: bool,
+    atk_is_squad: bool,
+    vic_is_squad: bool,
+    is_tk: bool,
+}
+
+impl MatchRecord {
+    fn attribution(&self, ev: &MatchEvent) -> Attribution {
+        let (atk_is_me, vic_is_me) = self.my_nick.as_deref()
+            .map(|me| ev.matching_sides(me, self.my_team_id)).unwrap_or_default();
+        let (a, v) = ev.squad_sides(&self.own_roster, self.my_team_id, self.team_size);
+        let atk_is_squad = a || atk_is_me;
+        let vic_is_squad = v || vic_is_me;
+        let is_tk = ev.attacker_team == Some(ev.victim_team) || (atk_is_squad && vic_is_squad);
+        Attribution { atk_is_me, vic_is_me, atk_is_squad, vic_is_squad, is_tk }
+    }
+
+    fn recount(&mut self) {
+        self.my_kills = 0;
+        self.my_knocks = 0;
+        self.my_deaths = 0;
+        self.my_headshots = 0;
+        self.squad_kills = 0;
+        self.squad_knocks = 0;
+        for ev in &self.events {
+            let a = self.attribution(ev);
+            if ev.action == "knock" {
+                self.my_knocks += u32::from(a.atk_is_me && !a.is_tk);
+                self.squad_knocks += u32::from(a.atk_is_squad && !a.is_tk);
+            } else {
+                self.my_deaths += u32::from(a.vic_is_me);
+                self.my_kills += u32::from(a.atk_is_me && !a.is_tk);
+                self.my_headshots += u32::from(a.atk_is_me && ev.headshot && !a.is_tk);
+                self.squad_kills += u32::from(a.atk_is_squad && !a.is_tk);
+            }
+        }
+    }
+
+    // Older files may include every configured alias, even in Solo.
+    fn normalize_roster(mut self) -> Self {
+        if self.own_roster.len() > self.team_size {
+            if let Some(me) = &self.my_nick {
+                if let Some(i) = self.own_roster.iter().position(|n| names_similar(me, n)) {
+                    self.own_roster[..=i].rotate_right(1);
+                } else {
+                    self.own_roster.insert(0, me.clone());
+                }
+            }
+            self.own_roster.truncate(self.team_size);
+            self.recount();
+        }
+        self
+    }
+}
+
 pub fn build_match_record(
     tracker: &MatchTracker,
     _logical_now_ms: u64,
@@ -412,45 +472,7 @@ pub fn build_match_record(
     let (teams, events) = tracker.build_teams_and_canonical_events(false);
     let my_nick = tracker.primary_my_nick();
     let my_team_id = tracker.my_team_id;
-
-    let mut my_kills = 0u32;
-    let mut my_knocks = 0u32;
-    let mut my_deaths = 0u32;
-    let mut my_headshots = 0u32;
-    let mut squad_kills = 0u32;
-    let mut squad_knocks = 0u32;
-
     let own_roster = tracker.own_roster();
-    for ev in &events {
-        let (atk_is_me, vic_is_me) = my_nick.as_deref()
-            .map(|me| ev.matching_sides(me, my_team_id)).unwrap_or_default();
-        let (atk_is_squad, vic_is_squad) = ev.roster_sides(&own_roster, my_team_id);
-        let atk_is_squad = atk_is_squad || atk_is_me;
-        let vic_is_squad = vic_is_squad || vic_is_me;
-        let is_tk = ev.attacker_team == Some(ev.victim_team)
-            || (atk_is_squad && vic_is_squad);
-
-        if atk_is_me && !is_tk {
-            if ev.action == "knock" {
-                my_knocks += 1;
-            } else {
-                my_kills += 1;
-                if ev.headshot {
-                    my_headshots += 1;
-                }
-            }
-        }
-        if vic_is_me && ev.action != "knock" {
-            my_deaths += 1;
-        }
-        if atk_is_squad && !is_tk {
-            if ev.action == "knock" {
-                squad_knocks += 1;
-            } else {
-                squad_kills += 1;
-            }
-        }
-    }
 
     let (outcome, outcome_manual) = if let Some(manual) = existing_manual_outcome {
         (manual.to_string(), true)
@@ -466,7 +488,7 @@ pub fn build_match_record(
         now.saturating_sub(started)
     };
 
-    MatchRecord {
+    let mut record = MatchRecord {
         team_colors: tracker.team_colors.clone(),
         schema_version: SCHEMA_VERSION,
         match_id,
@@ -485,16 +507,18 @@ pub fn build_match_record(
         hud_alive: tracker.hud_alive,
         min_hud_alive: tracker.min_hud_alive,
         max_hud_alive: tracker.max_hud_alive,
-        my_kills,
-        my_knocks,
-        my_deaths,
-        my_headshots,
-        squad_kills,
-        squad_knocks,
+        my_kills: 0,
+        my_knocks: 0,
+        my_deaths: 0,
+        my_headshots: 0,
+        squad_kills: 0,
+        squad_knocks: 0,
         total_events: events.len(),
         events,
         teams,
-    }
+    };
+    record.recount();
+    record
 }
 
 fn infer_outcome(
@@ -548,7 +572,8 @@ pub fn unique_post_reset_archive_key(
     started_unix: u64,
     queued: &[MatchRecord],
 ) -> String {
-    let clean_base = sanitize_id_for_filename(base_id);
+    // Cap base to 18 chars so `<base>_r<hhmmss>_<suffix>` always fits inside the 32-char filename limit.
+    let clean_base: String = sanitize_id_for_filename(base_id).chars().take(18).collect();
     let stem = format!("{clean_base}_r{}", unix_to_local_hhmmss(started_unix));
     let mut cand = stem.clone();
     let mut suffix = 2u32;
@@ -564,7 +589,7 @@ pub fn unique_post_reset_archive_key(
 fn read_manual_outcome(path: &Path) -> Option<String> {
     fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}')).ok())
+        .and_then(|raw| parse_record(&raw).ok())
         .and_then(|r| if r.outcome_manual { Some(r.outcome) } else { None })
 }
 
@@ -610,6 +635,11 @@ pub fn save_archive_backups(base_dir: &Path, records: &[MatchRecord]) -> Result<
     atomic_write_json(&base_dir.join(ARCHIVE_BACKUP_FILE), &records)
 }
 
+fn parse_record(raw: &str) -> serde_json::Result<MatchRecord> {
+    serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}'))
+        .map(MatchRecord::normalize_roster)
+}
+
 fn try_load_match_detail(
     archive_dir: &Path,
     date: &str,
@@ -625,7 +655,7 @@ fn try_load_match_detail(
     for attempt in 0..3 {
         match fs::read_to_string(&path) {
             Ok(raw) => {
-                let rec = serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}'))
+                let rec = parse_record(&raw)
                     .map_err(|e| format!("parse {}: {e}", path.display()))?;
                 return Ok(Some(rec));
             }
@@ -689,6 +719,7 @@ fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent, team_size: usize
     } else if out.weapon_icon.is_none() && out.weapon_name == older.weapon_name {
         out.weapon_icon = older.weapon_icon.clone();
     }
+    out.confirmed_player_attack = out.confirmed_by(newer) || out.confirmed_by(older);
     if out.attacker_width_px == 0 {
         out.attacker_width_px = older.attacker_width_px;
     }
@@ -802,7 +833,24 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
                 }
                 Some(slots)
             }
-            (Some(s), None) | (None, Some(s)) => Some(s.clone()),
+            (Some(s), None) => {
+                let mut slots = s.clone();
+                let limit = newer.team_size.min(4);
+                for raw in &older.own_roster {
+                    let clean = raw.trim();
+                    if clean.len() < 3 || slots.iter().flatten().any(|e| names_similar(e, clean)) {
+                        continue;
+                    }
+                    if slots.iter().flatten().count() >= limit {
+                        break;
+                    }
+                    if let Some(empty) = slots.iter_mut().find(|slot| slot.is_none()) {
+                        *empty = Some(clean.to_string());
+                    }
+                }
+                Some(slots)
+            }
+            (None, Some(s)) => Some(s.clone()),
             (None, None) => None,
         };
         let meta_changed = min_hud != newer.min_hud_alive
@@ -860,12 +908,14 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
         }
     } else {
         let mut base = older.clone();
+        base.my_team_id = newer.my_team_id.or(older.my_team_id);
         base.squad_slots = base.squad_slots.filter(|s| s.iter().any(|x| x.is_some()));
         for (oi, event) in base.events.iter_mut().enumerate() {
             if let Some(ni) = older_to_newer[oi] {
                 *event = merge_matching_event(event, &newer.events[ni], newer.team_size);
             }
         }
+        let locked_base: Vec<bool> = older_to_newer.iter().map(|m| m.is_some()).collect();
         let mut delta = newer.clone();
         delta.squad_slots = delta.squad_slots.filter(|s| s.iter().any(|x| x.is_some()));
         delta.events = newer
@@ -883,7 +933,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
         }
         let mut tracker = MatchTracker::new(newer.team_size);
         tracker.restore_from_record(&delta);
-        tracker.restore_from_record(&base);
+        tracker.restore_from_record_with_locked(&base, Some(&locked_base));
         if tracker.primary_my_nick().is_some() {
             let extra_manual: Vec<String> = merged_roster
                 .iter()
@@ -919,6 +969,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
         record.outcome = if newer.outcome_manual { &newer.outcome } else { &older.outcome }.clone();
         record.outcome_manual = true;
     }
+    record.recount();
     record
 }
 
@@ -1000,7 +1051,7 @@ pub fn find_archived_match(archive_dir: &Path, match_id: &str) -> Option<MatchRe
         let cand = dir.join(&target_name);
         if cand.is_file() {
             if let Ok(raw) = fs::read_to_string(&cand) {
-                if let Ok(rec) = serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}')) {
+                if let Ok(rec) = parse_record(&raw) {
                     return Some(rec);
                 }
             }
@@ -1009,7 +1060,7 @@ pub fn find_archived_match(archive_dir: &Path, match_id: &str) -> Option<MatchRe
     let flat = archive_dir.join(&target_name);
     if flat.is_file() {
         if let Ok(raw) = fs::read_to_string(&flat) {
-            if let Ok(rec) = serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}')) {
+            if let Ok(rec) = parse_record(&raw) {
                 return Some(rec);
             }
         }
@@ -1020,7 +1071,7 @@ pub fn find_archived_match(archive_dir: &Path, match_id: &str) -> Option<MatchRe
 pub fn load_match_detail(archive_dir: &Path, date: &str, match_id: &str) -> Option<MatchRecord> {
     let path = existing_match_record_path(archive_dir, date, match_id)?;
     let raw = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}')).ok()
+    parse_record(&raw).ok()
 }
 
 pub fn set_match_outcome(
@@ -1067,7 +1118,7 @@ pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
                     if fp.extension().and_then(|s| s.to_str()) == Some("json") {
                         if let Ok(raw) = fs::read_to_string(&fp) {
                             if let Ok(rec) =
-                                serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}'))
+                                parse_record(&raw)
                             {
                                 records.push(rec);
                             }
@@ -1078,7 +1129,7 @@ pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
         } else if p.extension().and_then(|s| s.to_str()) == Some("json") {
             if let Ok(raw) = fs::read_to_string(&p) {
                 if let Ok(rec) =
-                    serde_json::from_str::<MatchRecord>(raw.trim_start_matches('\u{FEFF}'))
+                    parse_record(&raw)
                 {
                     records.push(rec);
                 }
@@ -1281,15 +1332,8 @@ pub fn analytics_with_names(
 
         let match_key = format!("{}_{}", rec.date, rec.match_id);
         for (original, ev) in rec.events.iter().zip(&shown.events) {
-            let (atk_is_me, vic_is_me) = rec
-                .my_nick
-                .as_deref()
-                .map(|me| original.matching_sides(me, rec.my_team_id))
-                .unwrap_or_default();
-            let (atk_is_squad, vic_is_squad) =
-                original.roster_sides(&rec.own_roster, rec.my_team_id);
-            let is_tk = ev.attacker_team == Some(ev.victim_team)
-                || ((atk_is_squad || atk_is_me) && (vic_is_squad || vic_is_me));
+            let Attribution { atk_is_me, vic_is_me, atk_is_squad, vic_is_squad, is_tk } =
+                rec.attribution(original);
 
             if let Some(w) = &ev.weapon_name {
                 if !is_tk && !is_environmental_cause(w, ev.weapon_icon.as_deref()) {
@@ -1790,6 +1834,12 @@ mod tests {
         let record = build_match_record(&tracker, 1_000, None);
         assert_eq!(record.teams[0].estimated_alive, 1);
         assert_eq!(record.teams[0].unknown_slots, 0);
+        let mut legacy = record;
+        legacy.own_roster.insert(0, "PreviousPartner".into());
+        legacy.squad_kills = 99;
+        let normalized = parse_record(&serde_json::to_string(&legacy).unwrap()).unwrap();
+        assert_eq!(normalized.own_roster, ["SoloPlayer"]);
+        assert_eq!(normalized.squad_kills, 0);
         let dir = std::env::temp_dir().join(format!("pubg_solo_{}_{}", std::process::id(), now_unix_secs()));
         save_match_record(&dir, &tracker, 1_000).unwrap();
         assert_eq!(compute_analytics(&dir, 30, 1).total_matches, 1);
@@ -2204,5 +2254,91 @@ mod tests {
         assert!(merged2.squad_slots.as_ref().is_some_and(|s| s.iter().flatten().any(|n| n == "PartnerOnly")));
         assert_eq!(merged2.team_colors.get(&12), Some(&[200, 210, 220]));
         assert_eq!(merged2.team_colors.get(&7), Some(&[70, 80, 90]));
+    }
+
+    #[test]
+    fn merge_branch2_preserves_simultaneous_placeholders_my_team_id_and_short_key() {
+        let mut t = MatchTracker::new(2);
+        t.current_match_id = Some("br2key".into());
+        t.started_at_unix = Some(1_700_000_500);
+        t.my_team_id = Some(6);
+        let make_ph = |id: u64, confirmed_attack: bool| MatchEvent {
+            id,
+            ts_label: "00:20".into(),
+            at_ms: 20_000,
+            last_seen_ms: Some(20_500),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.75,
+            weapon_hits: 2,
+            confirmed_player_attack: confirmed_attack,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: Vec::new(),
+            attacker_team: Some(6),
+            attacker_name: Some("AlphaHero".into()),
+            victim_team: 12,
+            victim_name: "Player#12".into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("Frag Grenade".into()),
+            weapon_icon: None,
+            is_own_team: true,
+            is_wipe_credit: false,
+        };
+        t.events.push(make_ph(1, true));
+        t.events.push(make_ph(2, false));
+        let mut older = build_match_record(&t, 21_000, None);
+        older.own_roster = vec!["AlphaHero".into(), "LegacyMate".into()];
+        older.squad_slots = None;
+
+        // Disjoint newer snapshot triggers Branch 2, loses my_team_id, and has a distinct event
+        let mut newer = older.clone();
+        newer.updated_at_unix += 10;
+        newer.my_team_id = None;
+        newer.squad_slots = Some([Some("AlphaHero".into()), None, None, None]);
+        newer.events = vec![MatchEvent {
+            id: 3,
+            at_ms: 30_000,
+            victim_team: 19,
+            victim_name: "DistinctEnemy".into(),
+            ..make_ph(3, false)
+        }];
+        let merged = merge_archive_records(&older, &newer);
+        assert_eq!(merged.events.len(), 3, "both simultaneous Player#12 events must survive Branch 2");
+        assert_eq!(merged.my_team_id, Some(6), "my_team_id must fall back to older when newer is None");
+        assert!(merged.events.iter().any(|e| e.confirmed_player_attack));
+
+        // Branch 1A: newer is superset with Some(squad_slots) still backfills legacy older.own_roster
+        let mut newer_sup = older.clone();
+        newer_sup.updated_at_unix += 20;
+        newer_sup.squad_slots = Some([Some("AlphaHero".into()), None, None, None]);
+        newer_sup.events[0].confirmed_player_attack = false;
+        let merged_1a = merge_archive_records(&older, &newer_sup);
+        assert!(merged_1a.events[0].confirmed_player_attack);
+        assert!(merged_1a
+            .squad_slots
+            .as_ref()
+            .is_some_and(|s| s.iter().flatten().any(|n| n == "LegacyMate")));
+
+        // Post-reset key on a 32-char base_id must still stay unique and within filename cap
+        let dir = std::env::temp_dir().join(format!("pubg_matchlog_longkey_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let long_base = "abcdefghijklmnopqrstuvwxyz123456";
+        let k1 = unique_post_reset_archive_key(&dir, "2026-12-27", long_base, 1_700_000_500, &[]);
+        assert!(k1.len() <= 32);
+        let k2 = unique_post_reset_archive_key(
+            &dir,
+            "2026-12-27",
+            long_base,
+            1_700_000_500,
+            &[MatchRecord { match_id: k1.clone(), date: "2026-12-27".into(), ..older }],
+        );
+        assert_ne!(k1, k2);
+        assert!(k2.len() <= 32);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

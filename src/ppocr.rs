@@ -1,6 +1,7 @@
 use crate::icons::resize_bilinear;
 use libloading::os::windows::{Library, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use ort::{session::Session, value::Tensor};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const MODEL: &[u8] = include_bytes!("../models/en_PP-OCRv5_rec_mobile.onnx");
@@ -10,18 +11,20 @@ const HEIGHT: usize = 48;
 // already needs a working API, even when loading the DLL itself fails.
 fn init_runtime() -> Result<(), Box<dyn std::error::Error>> {
     static RUNTIME: OnceLock<Library> = OnceLock::new();
+    static READY: AtomicBool = AtomicBool::new(false);
     static INIT_LOCK: Mutex<()> = Mutex::new(());
-    if RUNTIME.get().is_some() {
+    if READY.load(Ordering::Acquire) {
         return Ok(());
     }
     let _guard = INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if RUNTIME.get().is_some() {
+    if READY.load(Ordering::Relaxed) {
         return Ok(());
     }
     let path = std::env::current_exe()?.with_file_name("onnxruntime.dll");
     // SAFETY: Use the ONNX Runtime C ABI and request exactly the API version
     // compiled into ort. Store the DLL handle in RUNTIME before registering
-    // the global API so it stays loaded for the API's entire lifetime.
+    // the global API so it stays loaded for the API's entire lifetime, and only
+    // publish READY after ort::init().commit() completes.
     unsafe {
         let dll = Library::load_with_flags(path, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)?;
         let get_base = dll.get::<unsafe extern "system" fn() -> *const ort::sys::OrtApiBase>("OrtGetApiBase")?;
@@ -32,6 +35,7 @@ fn init_runtime() -> Result<(), Box<dyn std::error::Error>> {
         ort::set_api(api_copy);
         ort::init().with_telemetry(false).commit();
     }
+    READY.store(true, Ordering::Release);
     Ok(())
 }
 
@@ -67,9 +71,16 @@ impl NameReader {
         };
         let tensor = Tensor::from_array(([1, 3, HEIGHT, dst_w], input))?;
         let output = self.session.run(ort::inputs![tensor])?;
-        let (shape, scores) = output[0].try_extract_tensor::<f32>()?;
-        if shape.last().copied() != Some(self.alphabet.len() as i64) {
-            return Err(ort::Error::new("Unexpected OCR output alphabet"));
+        let first = output
+            .values()
+            .next()
+            .ok_or_else(|| ort::Error::new("Missing OCR output tensor"))?;
+        let (shape, scores) = first.try_extract_tensor::<f32>()?;
+        if shape.len() != 3
+            || shape[0] != 1
+            || shape[2] != self.alphabet.len() as i64
+        {
+            return Err(ort::Error::new("Unexpected OCR output shape"));
         }
         Ok(decode(scores, &self.alphabet))
     }
@@ -105,7 +116,8 @@ fn prepare_input(rgb: &[u8], stride: usize, width: usize) -> Option<(usize, Vec<
     if dst_w == 0 {
         return None;
     }
-    let mut input = Vec::with_capacity(3 * HEIGHT * dst_w);
+    let total_elems = dst_w.checked_mul(3 * HEIGHT)?;
+    let mut input = Vec::with_capacity(total_elems);
     // RGB capture -> normalized BGR planes (NCHW).
     for channel in [2, 1, 0] {
         let plane: Vec<_> = rows

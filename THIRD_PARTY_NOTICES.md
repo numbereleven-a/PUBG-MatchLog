@@ -21,6 +21,7 @@ The icons and dictionaries under `assets/icons/` and `assets/dictionaries/` orig
 
 - The embedded English PP-OCRv5 mobile recognition model from [PaddleOCR](https://huggingface.co/PaddlePaddle/en_PP-OCRv5_mobile_rec_onnx) uses the [Apache License 2.0](licenses/Apache-2.0.txt). The unmodified ONNX file comes from [RapidOCR v3.10.0](https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/en_PP-OCRv5_rec_mobile.onnx).
 - The Windows package includes the CPU library from [Microsoft.ML.OnnxRuntime 1.24.2](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.2). See its [MIT license](licenses/ONNXRuntime-MIT.txt) and [third-party notices](licenses/ONNXRuntime-ThirdPartyNotices.txt).
+- The packaged DLL is an unsigned copy with absolute build paths removed. To use the original Microsoft-signed DLL, extract `runtimes/win-x64/native/onnxruntime.dll` from the linked package.
 
 ## Rust Dependencies (`Cargo.toml` / `Cargo.lock`)
 

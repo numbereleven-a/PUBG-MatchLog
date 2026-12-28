@@ -42,7 +42,7 @@ pub fn preview(frame: &RoiFrame, icons: &IconBank, ocr: &WinOcr,
     for (slot, (x, w, h, y, _)) in find_right_badges(&feed.rgb, feed.width, feed.height, None)
         .into_iter().take(MAX_KILLFEED_ROWS).enumerate() {
         parser.knock_badges.clear();
-        let parsed = parser.parse_slot(&feed, slot, BadgeBox { x, w, h, y }, icons, &ocr, None);
+        let parsed = parser.parse_slot(&feed, slot, BadgeBox { x, w, h, y }, icons, &ocr, None, false);
         let result = parsed.map(|p| {
             let display = |name: &str, team| lists.corrected(name, own.is_some() && own == team, false)
                 .unwrap_or_else(|| name.to_owned());
@@ -96,7 +96,8 @@ struct SigCacheEntry {
     last_seen_seq: u64,
     samples: u8,
     frozen: bool,
-    weapon_recheck: bool,
+    prev_cached_attack: bool,
+    weapon_hits: u8,
     attacker_team_votes: Vec<(u8, u32, Option<[u8; 3]>)>,
     attacker_votes: Vec<(String, u32)>,
     victim_votes: Vec<(String, u32)>,
@@ -109,7 +110,8 @@ impl SigCacheEntry {
             last_seen_seq: frame_seq,
             samples: 1,
             frozen: false,
-            weapon_recheck: false,
+            prev_cached_attack: false,
+            weapon_hits: u8::from(parsed.weapon_name.is_some()),
             attacker_team_votes: Vec::with_capacity(3),
             attacker_votes: Vec::with_capacity(3),
             victim_votes: Vec::with_capacity(3),
@@ -130,10 +132,13 @@ impl SigCacheEntry {
     }
 
     fn record_sample(&mut self, frame_seq: u64, parsed: &ParsedRow, is_clean: bool) -> ParsedRow {
-        // Forward competing armed reads independently. Caching the first one
-        // here could turn a following zone frame into a second player vote.
-        if self.row.is_cause_only && is_clean && parsed.clean_player_attack() {
+        // Never reconstruct one kind of death from the other. The journal
+        // decides between competing causes using independent observations.
+        if self.row.is_cause_only != parsed.is_cause_only {
             self.last_seen_seq = frame_seq;
+            self.prev_cached_attack = true;
+            self.frozen = false;
+            self.row.consensus_verified = false;
             return parsed.clone();
         }
         self.last_seen_seq = frame_seq;
@@ -178,32 +183,25 @@ impl SigCacheEntry {
         }
 
         self.row.victim_color = parsed.victim_color;
-        let allow_cause_only = if parsed.is_cause_only {
-            self.row.attacker_name.is_none()
-        } else {
-            !self.row.is_cause_only
-        };
-        if parsed.weapon_name.is_some()
-            && allow_cause_only
-            && (self.row.weapon_name.is_none()
-                || parsed.weapon_score >= self.row.weapon_score + 0.05
-                || (parsed.is_cause_only && self.row.attacker_name.is_none()))
-        {
-            self.row.weapon_name = parsed.weapon_name.clone();
-            self.row.weapon_icon = parsed.weapon_icon.clone();
-            self.row.weapon_score = parsed.weapon_score;
-            self.row.is_cause_only = parsed.is_cause_only;
-            if parsed.is_cause_only {
-                self.row.attacker_team = None;
-                self.row.attacker_name = None;
-                self.row.attacker_color = None;
-                self.row.attacker_width_px = 0;
-                self.row.headshot = false;
-                self.attacker_team_votes.clear();
-                self.attacker_votes.clear();
+        if parsed.weapon_name.is_some() {
+            if self.row.weapon_name == parsed.weapon_name
+                && self.row.is_cause_only == parsed.is_cause_only
+            {
+                if parsed.weapon_score > self.row.weapon_score {
+                    self.row.weapon_score = parsed.weapon_score;
+                }
+                self.weapon_hits = self.weapon_hits.saturating_add(1);
+            } else {
+                let margin = if self.weapon_hits >= 2 { 0.10 } else { 0.05 };
+                if self.row.weapon_name.is_none() || parsed.weapon_score >= self.row.weapon_score + margin {
+                    self.row.weapon_name = parsed.weapon_name.clone();
+                    self.row.weapon_icon = parsed.weapon_icon.clone();
+                    self.row.weapon_score = parsed.weapon_score;
+                    self.weapon_hits = 1;
+                }
             }
         }
-        if !self.row.is_cause_only && !parsed.is_cause_only {
+        if !self.row.is_cause_only {
             self.row.headshot |= parsed.headshot;
             if self.row.attacker_width_px == 0 && parsed.attacker_width_px > 0 {
                 self.row.attacker_width_px = parsed.attacker_width_px;
@@ -214,38 +212,76 @@ impl SigCacheEntry {
         }
 
         self.samples = self.samples.saturating_add(1);
-        if exact_match {
-            self.frozen = true;
-            self.row.consensus_verified = true;
-        } else {
+        if !exact_match {
             if let Some(best_vic) = crate::tracker::resolve_name_consensus(&self.victim_votes) {
                 self.row.victim_name = best_vic;
             }
             if let Some(best_atk) = crate::tracker::resolve_name_consensus(&self.attacker_votes) {
                 self.row.attacker_name = Some(best_atk);
             }
-            let row_clean = is_clean_parsed_row(&self.row);
-            if (self.samples >= 3 && row_clean) || self.samples >= 4 {
-                self.frozen = true;
-                self.row.consensus_verified = row_clean;
-            }
         }
-
+        // Consensus can improve spelling for display. Only a fresh read
+        // matching the result can vote or complete a two-frame confirmation.
         let mut out = self.row.clone();
-        out.cached_attack = out.weapon_name != parsed.weapon_name
-            || out.attacker_team != parsed.attacker_team || out.attacker_name != parsed.attacker_name
-            || out.victim_name != parsed.victim_name || out.is_cause_only != parsed.is_cause_only;
-        // Do not freeze on the first good read after a missing or conflicting
-        // weapon. The tracker needs a second real frame to correct a cause.
-        let recheck = self.weapon_recheck;
-        self.weapon_recheck = self.row.weapon_name != parsed.weapon_name;
-        if recheck || weapon_changed {
-            self.frozen = false;
-            self.row.consensus_verified = false;
-            out.consensus_verified = false;
-        }
+        out.cached_attack = out.attacker_team != parsed.attacker_team
+            || out.attacker_name != parsed.attacker_name
+            || out.weapon_name != parsed.weapon_name
+            || out.victim_name != parsed.victim_name;
+        let agreed = exact_match || (self.samples >= 3 && self.has_vote_agreement());
+        self.frozen = agreed && is_clean && !weapon_changed
+            && u32::from(self.samples) >= out.required_hits()
+            && out.independent_read() && !self.prev_cached_attack;
+        self.prev_cached_attack = !out.independent_read() || weapon_changed;
+        self.row.consensus_verified = self.frozen;
+        out.consensus_verified = self.frozen;
         out.row_slot = parsed.row_slot;
         out
+    }
+
+    fn has_vote_agreement(&self) -> bool {
+        let team_ok = match self.row.attacker_team {
+            Some(best) => self
+                .attacker_team_votes
+                .iter()
+                .find(|(t, _, _)| *t == best)
+                .is_some_and(|(_, c, _)| *c >= 2),
+            None => true,
+        };
+        let name_agreed = |votes: &[(String, u32)]| -> bool {
+            if votes.iter().any(|(_, c)| *c >= 2) {
+                return true;
+            }
+            let mut by_len: std::collections::BTreeMap<usize, Vec<(Vec<char>, u32)>> =
+                std::collections::BTreeMap::new();
+            for (s, c) in votes {
+                if name_is_clean(s) {
+                    let chars: Vec<char> = s.chars().collect();
+                    by_len.entry(chars.len()).or_default().push((chars, *c));
+                }
+            }
+            by_len.into_iter().any(|(len, group)| {
+                let total: u32 = group.iter().map(|(_, c)| *c).sum();
+                if len == 0 || total < 3 {
+                    return false;
+                }
+                let mut agreed_pos = 0usize;
+                for pos in 0..len {
+                    let mut counts: std::collections::BTreeMap<char, u32> =
+                        std::collections::BTreeMap::new();
+                    for (chars, c) in &group {
+                        let ch = chars[pos].to_ascii_lowercase();
+                        *counts.entry(ch).or_insert(0) += *c;
+                    }
+                    if counts.values().any(|&cnt| cnt >= 2) {
+                        agreed_pos += 1;
+                    }
+                }
+                agreed_pos * 4 >= len * 3
+            })
+        };
+        let vic_ok = name_agreed(&self.victim_votes);
+        let atk_ok = self.row.attacker_name.is_none() || name_agreed(&self.attacker_votes);
+        team_ok && vic_ok && atk_ok
     }
 }
 
@@ -281,8 +317,8 @@ pub struct FrameParser {
     sig_cache: HashMap<u64, SigCacheEntry>,
     recent_miss_sigs: HashMap<u64, u32>,
     frame_seq: u64,
-    /// Auto-calibrated horizontal X position of the right-hand team badge (e.g. 543 or 563 depending on PUBG HUD margin).
-    locked_right_x: Option<usize>,
+    /// Auto-calibrated horizontal RIGHT edge (`rb_x + rb_w`) of the right-hand team badge column.
+    locked_right_edge: Option<usize>,
     miss_at_lock: u32,
     kill_map_buf: Vec<f32>,
     knock_map_buf: Vec<f32>,
@@ -299,7 +335,7 @@ impl FrameParser {
             sig_cache: HashMap::new(),
             recent_miss_sigs: HashMap::new(),
             frame_seq: 0,
-            locked_right_x: None,
+            locked_right_edge: None,
             miss_at_lock: 0,
             kill_map_buf: Vec::with_capacity(ROI_W * 16),
             knock_map_buf: Vec::with_capacity(ROI_W * 16),
@@ -315,7 +351,7 @@ impl FrameParser {
         self.sig_cache.clear();
         self.recent_miss_sigs.clear();
         self.frame_seq = 0;
-        self.locked_right_x = None;
+        self.locked_right_edge = None;
         self.miss_at_lock = 0;
     }
 
@@ -340,7 +376,8 @@ impl FrameParser {
                 .retain(|_, entry| cur_seq.saturating_sub(entry.last_seen_seq) <= SIG_CACHE_MAX_AGE_FRAMES);
         }
 
-        let candidates = find_right_badges(&frame.rgb, frame.width, frame.height, self.locked_right_x);
+        let candidates =
+            find_right_badges(&frame.rgb, frame.width, frame.height, self.locked_right_edge);
         let mut results = Vec::new();
         for (slot, (rb_x, rb_w, rb_h, y0, _)) in candidates.into_iter().enumerate() {
             if results.len() >= MAX_KILLFEED_ROWS {
@@ -353,9 +390,9 @@ impl FrameParser {
                 y: y0,
             };
             if let Some(parsed) =
-                self.parse_slot(frame, slot, badge, icons, ocr, log.as_deref_mut())
+                self.parse_slot(frame, slot, badge, icons, ocr, log.as_deref_mut(), true)
             {
-                self.locked_right_x = Some(rb_x);
+                self.locked_right_edge = Some(rb_x + rb_w);
                 self.miss_at_lock = 0;
                 results.push(parsed);
             }
@@ -369,9 +406,9 @@ impl FrameParser {
                     &boosted.rgb,
                     boosted.width,
                     boosted.height,
-                    self.locked_right_x,
+                    self.locked_right_edge,
                 );
-                if dim_cands.is_empty() && self.locked_right_x.is_some() {
+                if dim_cands.is_empty() && self.locked_right_edge.is_some() {
                     dim_cands = find_right_badges(&boosted.rgb, boosted.width, boosted.height, None);
                 }
                 for (slot, (rb_x, rb_w, rb_h, y0, _)) in dim_cands.into_iter().enumerate() {
@@ -385,19 +422,19 @@ impl FrameParser {
                         y: y0,
                     };
                     if let Some(parsed) =
-                        self.parse_slot(&boosted, slot, badge, icons, ocr, log.as_deref_mut())
+                        self.parse_slot(&boosted, slot, badge, icons, ocr, log.as_deref_mut(), true)
                     {
-                        self.locked_right_x = Some(rb_x);
+                        self.locked_right_edge = Some(rb_x + rb_w);
                         self.miss_at_lock = 0;
                         results.push(parsed);
                     }
                 }
             }
         }
-        if results.is_empty() && self.locked_right_x.is_some() {
+        if results.is_empty() && self.locked_right_edge.is_some() {
             self.miss_at_lock += 1;
             if self.miss_at_lock >= 4 {
-                self.locked_right_x = None;
+                self.locked_right_edge = None;
                 self.miss_at_lock = 0;
             }
         }
@@ -421,7 +458,7 @@ impl FrameParser {
         let Some(logger) = log.as_deref_mut() else {
             return;
         };
-        if !logger.enabled {
+        if !logger.is_active() {
             return;
         }
         let count = self.recent_miss_sigs.entry(miss_key).or_insert(0);
@@ -443,6 +480,7 @@ impl FrameParser {
         icons: &IconBank,
         ocr: &WinOcr,
         mut log: Option<&mut DebugLogger>,
+        allow_sig_cache: bool,
     ) -> Option<ParsedRow> {
         let rgb = &frame.rgb;
         let w = frame.width;
@@ -747,26 +785,27 @@ impl FrameParser {
         let strong_knock = status.kind == StatusKind::Knock && status.score >= STRONG_KNOCK;
         // Check row signature (including left attacker/weapon fingerprint + TTL) to skip redundant OCR
         // once a row has passed multi-frame consensus (2 identical reads or 3-sample vote).
+        // After a gap even the same signature must earn independent votes again.
+        // Skip caching when previewing or when the strip is flat/saturated (e.g. bright sky/snow).
         let sig_knock_map = colored_knock_map.as_deref().unwrap_or(knock_map);
-        let sig = compute_row_signature(victim_team, &status, kill_map, sig_knock_map, scan_w, rb_x);
-        if let Some(entry) = self.sig_cache.get_mut(&sig) {
-            if self.frame_seq.saturating_sub(entry.last_seen_seq) <= SIG_CACHE_MAX_AGE_FRAMES
-                && entry.row.victim_team == victim_team
-                && entry.row.action == status.kind
-            {
-                entry.last_seen_seq = self.frame_seq;
-                // Environmental rows have no attacker identity to verify a
-                // cache hit against. Let a later armed reading challenge them.
-                if entry.frozen && !entry.row.is_cause_only {
+        let (sig, sig_cacheable) =
+            compute_row_signature(victim_team, &status, kill_map, sig_knock_map, scan_w, rb_x);
+        let use_cache = allow_sig_cache && sig_cacheable;
+        if use_cache {
+            if let Some(entry) = self.sig_cache.get_mut(&sig) {
+                let age = self.frame_seq.saturating_sub(entry.last_seen_seq);
+                if age == 1
+                    && entry.row.victim_team == victim_team
+                    && entry.row.action == status.kind
+                    && entry.frozen
+                    && !entry.row.is_cause_only
+                {
+                    entry.last_seen_seq = self.frame_seq;
                     self.ocr_skipped_cached += 1;
                     let mut copy = entry.row.clone();
                     copy.row_slot = slot;
                     copy.cached_attack = true;
-                    if strong_knock {
-                        if let Some(team) = copy.attacker_team {
-                            self.knock_badges.push((slot, team, victim_team));
-                        }
-                    }
+                    // A cached attacker badge is not another independent knock vote.
                     return Some(copy);
                 }
             }
@@ -1151,7 +1190,7 @@ impl FrameParser {
             };
 
         if let Some(logger) = log {
-            if logger.enabled {
+            if logger.is_active() {
                 let w_desc = weapon_match
                     .as_ref()
                     .map(|m| format!("{}({:.2})", m.name, m.score))
@@ -1226,20 +1265,29 @@ impl FrameParser {
         };
 
         // Multi-frame row consensus: take 2 samples (early-stop & freeze if identical) or 3-sample vote
-        // before freezing in sig_cache, while never starting a cache entry from an incomplete fade-in row.
-        let is_clean_row = is_clean_parsed_row(&parsed);
-        let has_fresh_entry = self.sig_cache.get(&sig).is_some_and(|e| {
-            self.frame_seq.saturating_sub(e.last_seen_seq) <= SIG_CACHE_MAX_AGE_FRAMES
-                && e.row.victim_team == parsed.victim_team
-                && e.row.action == parsed.action
-        });
-        if has_fresh_entry {
-            let entry = self.sig_cache.get_mut(&sig).unwrap();
-            return Some(entry.record_sample(self.frame_seq, &parsed, is_clean_row));
-        }
-        if is_clean_row {
-            self.sig_cache
-                .insert(sig, SigCacheEntry::from_sample(self.frame_seq, &parsed));
+        // before freezing in sig_cache, while never starting a cache entry from an incomplete fade-in row
+        // or reusing a cache entry already touched in the current frame.
+        if use_cache {
+            let is_clean_row = is_clean_parsed_row(&parsed);
+            let has_fresh_entry = self.sig_cache.get(&sig).is_some_and(|e| {
+                let age = self.frame_seq.saturating_sub(e.last_seen_seq);
+                age == 1
+                    && e.row.victim_team == parsed.victim_team
+                    && e.row.action == parsed.action
+            });
+            if has_fresh_entry {
+                let entry = self.sig_cache.get_mut(&sig).unwrap();
+                return Some(entry.record_sample(self.frame_seq, &parsed, is_clean_row));
+            }
+            if is_clean_row
+                && self
+                    .sig_cache
+                    .get(&sig)
+                    .is_none_or(|e| e.last_seen_seq != self.frame_seq)
+            {
+                self.sig_cache
+                    .insert(sig, SigCacheEntry::from_sample(self.frame_seq, &parsed));
+            }
         }
         Some(parsed)
     }
@@ -1388,8 +1436,10 @@ pub fn parse_match_watermark_text(raw: &str) -> Option<MatchWatermark> {
         return None;
     }
 
-    // Strategy 1: full 3-or-4-part version span (e.g. "2610.1.1.71" or OCR "2610.1-1.71")
-    if let Some((ver_start, ver_end, version)) = find_version_span(&compact_dots) {
+    // Strategy 1: try every 3-or-4-part version span (e.g. "2610.1.1.71" or OCR "2610.1-1.71")
+    // so dotted nicknames (e.g. "1.2.3 - 2612.1.1.47 - a1b2c3") don't abort before the real version.
+    let mut scan_from = 0usize;
+    while let Some((ver_start, ver_end, version)) = find_version_span_from(&compact_dots, scan_from) {
         let before = compact_dots[..ver_start].trim().trim_end_matches('-').trim();
         let after = compact_dots[ver_end..].trim().trim_start_matches('-').trim();
         let suffix: String = after.split_whitespace().collect();
@@ -1400,7 +1450,7 @@ pub fn parse_match_watermark_text(raw: &str) -> Option<MatchWatermark> {
                 match_id: id,
             });
         }
-        return None;
+        scan_from = ver_end.max(ver_start + 1);
     }
 
     // Strategy 2: fallback when OCR dropped part of the middle version (e.g. "Nick -2610 c5f84c" or "Nick 71 c5f84c"),
@@ -1463,9 +1513,9 @@ fn clean_watermark_nick(raw: &str) -> Option<String> {
     }
 }
 
-fn find_version_span(s: &str) -> Option<(usize, usize, String)> {
+fn find_version_span_from(s: &str, start_from: usize) -> Option<(usize, usize, String)> {
     let bytes = s.as_bytes();
-    let mut i = 0usize;
+    let mut i = start_from.min(bytes.len());
     while i < bytes.len() {
         let dot_glued_version = i > 0
             && bytes[i - 1] == b'.'
@@ -1791,15 +1841,40 @@ pub fn parse_alive_ru_with_en_digits(raw_ru: &str, raw_en: &str) -> Option<u8> {
     let (keyword, _) = find_ru_alive_keyword(&upper_ru)?;
     let prefix = upper_ru[..keyword].trim();
     let mut tokens = prefix.split_whitespace();
-    let first = tokens.next();
+    let first = tokens
+        .next()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_')));
     // A readable leading count followed by a non-"В" label word is the adjacent kill counter (e.g. "4 УБИТО В ЖИВЫХ").
-    if first.is_some_and(|token| token.chars().all(|ch| map_alive_digit_char(ch).is_some()))
-        && tokens.next().is_some_and(|token| {
-            token != "В" && token != "B"
-                && !token.chars().all(|ch| map_alive_digit_char(ch).is_some())
-        })
-    {
+    if first.is_some_and(|token| {
+        !token.is_empty() && token.chars().all(|ch| map_alive_digit_char(ch).is_some())
+    }) && tokens.next().is_some_and(|token| {
+        let clean = token.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'));
+        !clean.is_empty()
+            && clean != "В"
+            && clean != "B"
+            && !clean.chars().all(|ch| map_alive_digit_char(ch).is_some())
+    }) {
         return parse_alive_text(raw_ru);
+    }
+
+    // If Russian OCR already parsed pure ASCII digits right before "В ЖИВЫХ" (e.g. "59 В ЖИВЫХ"),
+    // prefer that directly so an adjacent EN kill counter ("4 YBITO B XVIBblX") cannot override it.
+    let ru_has_pure_ascii_digits = prefix
+        .split_whitespace()
+        .rev()
+        .find(|t| {
+            let c = t.trim_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '-' | '_'));
+            !c.is_empty() && c != "В" && c != "B"
+        })
+        .is_some_and(|tok| {
+            let clean = tok.trim_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '-' | '_'));
+            let digit_part = clean.strip_suffix('В').unwrap_or(clean);
+            !digit_part.is_empty() && digit_part.bytes().all(|b| b.is_ascii_digit())
+        });
+    if ru_has_pure_ascii_digits {
+        if let Some(v) = parse_alive_text(raw_ru) {
+            return Some(v);
+        }
     }
 
     // Prefer leading pure-ASCII digits from `en-US` OCR on the identical x=422..596 crop (e.g. "64 B XVIBblX")
@@ -1836,8 +1911,26 @@ fn extract_leading_ascii_alive(raw_en: &str) -> Option<u8> {
         if all_ok && !tok_digits.is_empty() && digits.len() + tok_digits.len() <= 3 {
             digits.push_str(&tok_digits);
         } else {
+            let rest: Vec<&str> = tokens.collect();
             if clean.bytes().any(|b| b.is_ascii_digit())
-                || tokens.any(|part| part.bytes().any(|b| b.is_ascii_digit()))
+                || rest.iter().any(|part| part.bytes().any(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            // Reject adjacent kill-counter phrasing like "4 YBITO B XVIBblX" where a non-"B"
+            // word sits between the leading digits and additional "B XVIBblX" tokens.
+            let first_upper = clean.to_ascii_uppercase();
+            if !digits.is_empty()
+                && !rest.is_empty()
+                && first_upper != "B"
+                && first_upper != "8"
+                && !matches!(first_upper.as_str(), "ALIVE" | "ALIV" | "LIVE" | "AUVE")
+                && rest.iter().any(|part| {
+                    let u = part
+                        .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'))
+                        .to_ascii_uppercase();
+                    u == "B" || u.contains("XV") || u.contains("IB") || u.contains("IV")
+                })
             {
                 return None;
             }
@@ -1989,19 +2082,24 @@ fn find_right_badges(
         best.map(|(bw, bh, sc)| (bx, bw, bh, by, sc))
     };
 
-    if let Some(lx) = locked_x {
-        // Badges are right-aligned across 16px, 18px, 20px and 22px widths (up to 6px left-edge shift).
-        let x0 = lx.saturating_sub(6).max(515);
-        let x1 = (lx + 6).min(max_x);
+    if let Some(re) = locked_x {
+        // Badges are right-aligned on `re = rb_x + rb_w` across 16..=22px widths (+-3px jitter).
+        let x0 = re.saturating_sub(25).max(515);
+        let x1 = re.saturating_sub(13).min(max_x);
         for by in 2..=max_y {
             let mut best_row: Option<(usize, usize, usize, usize, f32)> = None;
             for bx in x0..=x1 {
                 if !fast_badge_border_hint(rgb, w, bx, by) {
                     continue;
                 }
-                if let Some(cand) = eval_at(bx, by) {
-                    if best_row.map(|b| cand.4 > b.4).unwrap_or(true) {
-                        best_row = Some(cand);
+                for &(bw, bh) in &SIZES {
+                    if (bx + bw).abs_diff(re) > 3 {
+                        continue;
+                    }
+                    if let Some(sc) = badge_frame_score_sized(rgb, w, bx, by, bw, bh) {
+                        if best_row.map(|b| sc > b.4).unwrap_or(true) {
+                            best_row = Some((bx, bw, bh, by, sc));
+                        }
                     }
                 }
             }
@@ -2713,7 +2811,7 @@ fn compute_row_signature(
     knock_map: &[f32],
     w: usize,
     rb_x: usize,
-) -> u64 {
+) -> (u64, bool) {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
@@ -2737,6 +2835,8 @@ fn compute_row_signature(
         StatusKind::Kill => kill_map,
         StatusKind::Knock => knock_map,
     };
+    let mut vic_min = u64::MAX;
+    let mut vic_max = 0u64;
     let vx1 = rb_x.saturating_sub(3).min(w);
     let vx0 = (status.status_x + status.status_w + 4).min(vx1.saturating_sub(8));
     if vx1 > vx0 + 8 {
@@ -2750,12 +2850,16 @@ fn compute_row_signature(
                 }
             }
             let q = ((s / ((x1 - x0).max(1) * 12) as f32) * 5.0).round() as u64;
+            vic_min = vic_min.min(q);
+            vic_max = vic_max.max(q);
             mix(&mut h, q);
         }
     }
 
     // Coarse 10-column brightness fingerprint of the left weapon + attacker region so a repeat knock/kill
     // of the SAME victim by a different attacker/weapon NEVER collides with an earlier cached row!
+    let mut left_min = u64::MAX;
+    let mut left_max = 0u64;
     let lx1 = status.left_edge.min(w);
     let lx0 = lx1.saturating_sub(180);
     if lx1 > lx0 + 10 {
@@ -2769,10 +2873,14 @@ fn compute_row_signature(
                 }
             }
             let q = ((s / ((x1 - x0).max(1) * 12) as f32) * 4.0).round() as u64;
+            left_min = left_min.min(q);
+            left_max = left_max.max(q);
             mix(&mut h, q);
         }
     }
-    h
+    // Avoid caching on saturated bright-sky or completely dark strips where all bins collapse to one value
+    let cacheable = (vic_max > vic_min) || (left_max > left_min);
+    (h, cacheable)
 }
 
 #[cfg(test)]
@@ -2874,6 +2982,14 @@ mod tests {
         let w13 = parse_match_watermark_text("EjnxitDjcfjn.26121 1.51 12b3cd").unwrap();
         assert_eq!(w13.player_nick.as_deref(), Some("EjnxitDjcfjn"));
         assert_eq!(w13.match_id, "12b3cd");
+        // Dotted nickname before the real version span must continue scanning to the real version
+        let w14 = parse_match_watermark_text("Pro.1.2.3 - 2612.1.1.47 - a1b2c3").unwrap();
+        assert_eq!(w14.player_nick.as_deref(), Some("Pro.1.2.3"));
+        assert_eq!(w14.match_id, "a1b2c3");
+        // Strategy 2 fallback when OCR dropped a dot in the middle version
+        let w15 = parse_match_watermark_text("LocalHero - 2612 51 a1b2c3").unwrap();
+        assert_eq!(w15.player_nick.as_deref(), Some("LocalHero"));
+        assert_eq!(w15.match_id, "a1b2c3");
     }
 
     #[test]
@@ -2934,6 +3050,15 @@ mod tests {
             parse_alive_ru_with_en_digits("бА В ЖИВЫХ", "64 B XVIBblX"),
             Some(64)
         );
+        // Punctuation on leading RU killed token and pure ASCII digit preference
+        assert_eq!(
+            parse_alive_ru_with_en_digits("4, УБИТО 8 В ЖИВЫХ", "4, YBITO 8 B XVIBblX"),
+            Some(8)
+        );
+        assert_eq!(
+            parse_alive_ru_with_en_digits("4 УБИТО 12 В ЖИВЫХ", "4 YBITO B XVIBblX"),
+            Some(12)
+        );
         assert_eq!(parse_alive_text("0 ALIVE"), None);
         assert_eq!(parse_alive_text("SETTINGS"), None);
     }
@@ -2979,8 +3104,9 @@ mod tests {
         assert!(!vote.frozen);
         assert!(!after2.consensus_verified);
         let after3 = vote.record_sample(3, &d3, true);
-        assert!(vote.frozen);
-        assert!(after3.consensus_verified);
+        assert!(!vote.frozen);
+        assert!(after3.cached_attack);
+        assert!(!after3.consensus_verified);
         assert_eq!(after3.victim_name, "SagexTV");
 
         // 3. Disagreeing attacker_team on frame 1 must not freeze frame 1's wrong badge
@@ -3065,26 +3191,49 @@ mod tests {
         bluezone.weapon_score = 0.85;
         bluezone.is_cause_only = true;
 
-        // PvP row with known attacker must not become is_cause_only = true
+        // A zone reading cannot repeat a cached attacker.
         let mut entry = SigCacheEntry::from_sample(1, &base_pvp);
         let merged = entry.record_sample(2, &bluezone, false);
-        assert!(!merged.is_cause_only);
-        assert_eq!(merged.attacker_team, Some(12));
-        assert_eq!(merged.weapon_name.as_deref(), Some("M416"));
-
-        // Row without attacker_name switching to cause_only clears attacker_team
-        let mut no_atk = base_pvp.clone();
-        no_atk.attacker_name = None;
-        let mut entry2 = SigCacheEntry::from_sample(1, &no_atk);
-        let merged2 = entry2.record_sample(2, &bluezone, false);
-        assert!(merged2.is_cause_only);
-        assert_eq!(merged2.attacker_team, None);
-        assert_eq!(merged2.attacker_name, None);
-        let later = entry2.record_sample(3, &base_pvp, false);
-        assert!(later.is_cause_only);
-        assert_eq!(later.attacker_team, None);
-        assert_eq!(later.attacker_name, None);
-        assert_eq!(later.attacker_width_px, 0);
+        assert!(merged.is_cause_only && merged.independent_read());
+        assert_eq!(merged.attacker_team, None);
+        let mut flow = crate::tracker::MatchTracker::new(1);
+        flow.set_detected_my_nick("LocalHero");
+        flow.my_team_id = Some(7);
+        flow.observe_hud(Some(2), None, 0);
+        flow.observe_hud(Some(2), None, 500);
+        flow.ingest_frame(std::slice::from_ref(&base_pvp), 1000);
+        flow.ingest_frame(&[merged], 1250);
+        assert!(flow.events.is_empty());
+        flow.ingest_frame(&[entry.record_sample(3, &bluezone, true)], 1500);
+        let snapshot = |t: &crate::tracker::MatchTracker| t.snapshot(
+            "monitor", "active", "", false, None, 0, 0, "", "", Default::default(),
+            false, 0, 0, false, &[], 0, 0, &Default::default(), 2500,
+        );
+        let live = snapshot(&flow);
+        let zone_record = crate::match_store::build_match_record(&flow, 1500, None);
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].attacker_team, None);
+        assert_eq!(zone_record.events[0].weapon_name.as_deref(), Some("Bluezone"));
+        assert_eq!(serde_json::to_value(&live.enemy_evidence).unwrap()["sightings"], serde_json::json!([]));
+        for (seq, at) in [(4, 1750), (5, 2000)] {
+            flow.ingest_frame(&[entry.record_sample(seq, &base_pvp, true)], at);
+        }
+        let live = snapshot(&flow);
+        // Cross the real serialization boundary, including the fields skipped by serde.
+        let session = crate::match_store::SessionState::from_tracker(&flow);
+        let raw = serde_json::to_vec(&session).unwrap();
+        let mut resumed = crate::tracker::MatchTracker::new(1);
+        resumed.restore_from_session(&serde_json::from_slice(&raw).unwrap());
+        let saved = crate::match_store::build_match_record(&resumed, 2000, None);
+        let saved = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let merged = crate::match_store::merge_archive_records(&zone_record, &saved);
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].attacker_team, Some(12));
+        assert_eq!(serde_json::to_value(&live.enemy_evidence).unwrap()["sightings"][0]["team"], 12);
+        assert_eq!(merged.events.len(), 1);
+        assert!(merged.events[0].confirmed_player_attack);
+        assert_eq!(merged.events[0].attacker_team, Some(12));
+        assert_eq!(merged.events[0].weapon_name.as_deref(), Some("M416"));
 
         let mut initial_zone = SigCacheEntry::from_sample(1, &bluezone);
         let corrected = initial_zone.record_sample(2, &base_pvp, true);
@@ -3118,5 +3267,56 @@ mod tests {
         let sky = vec![0.92f32; 200 * 16];
         let (matched, _) = find_weapon_left_of(&sky, 200, 16, 150, &icons);
         assert!(matched.is_none());
+
+        // Saturated bright flat sky strip must be marked non-cacheable by compute_row_signature
+        let st = crate::icons::StatusMatch {
+            kind: StatusKind::Kill,
+            status_x: 60,
+            status_w: 14,
+            left_edge: 56,
+            headshot: false,
+            score: 0.9,
+        };
+        let (_, cacheable) = compute_row_signature(25, &st, &sky, &sky, 200, 180);
+        assert!(!cacheable);
+
+        // Non-weapon cached_attack (attacker_name missing on frame 2) must defer freeze and set cached_attack
+        let mut p_full = base_pvp.clone();
+        p_full.weapon_name = None;
+        let mut p_no_atk = p_full.clone();
+        p_no_atk.attacker_name = None;
+        let mut recheck = SigCacheEntry::from_sample(1, &p_full);
+        let out2 = recheck.record_sample(2, &p_no_atk, false);
+        assert!(!recheck.frozen);
+        assert!(out2.cached_attack);
+        let out3 = recheck.record_sample(3, &p_full, true);
+        assert!(!recheck.frozen);
+        assert!(!out3.cached_attack);
+
+        let mut late = SigCacheEntry::from_sample(1, &base_pvp);
+        let mut typo = base_pvp.clone();
+        typo.victim_name = "BravoTwa".into();
+        late.record_sample(2, &typo, true);
+        let mut incomplete = base_pvp.clone();
+        incomplete.attacker_name = None;
+        assert!(late.record_sample(3, &incomplete, false).cached_attack);
+        assert!(!late.frozen);
+        late.record_sample(4, &base_pvp, true);
+        assert!(!late.frozen);
+        late.record_sample(5, &base_pvp, true);
+        assert!(late.frozen);
+
+        // 3 mutually disagreeing reads must NOT set consensus_verified or freeze on frame 3
+        let mut v1 = base_pvp.clone();
+        v1.victim_name = "AlphaOne".into();
+        let mut v2 = base_pvp.clone();
+        v2.victim_name = "BravoTwo".into();
+        let mut v3 = base_pvp.clone();
+        v3.victim_name = "Charlie3".into();
+        let mut no_agree = SigCacheEntry::from_sample(1, &v1);
+        let _ = no_agree.record_sample(2, &v2, true);
+        let r3 = no_agree.record_sample(3, &v3, true);
+        assert!(!no_agree.frozen);
+        assert!(!r3.consensus_verified);
     }
 }

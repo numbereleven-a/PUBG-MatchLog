@@ -25,7 +25,10 @@ pub struct AutoNames {
 impl AutoNames {
     pub fn load(dir: &Path) -> io::Result<Self> {
         match fs::read(dir.join(AUTO_FILE)) {
-            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
+            Ok(data) => {
+                let clean = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
+                serde_json::from_slice(clean).map_err(io::Error::other)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -56,13 +59,19 @@ pub const FILES: [(&str, &str); 3] = [
     ("watchlist.txt", include_str!("../defaults/watchlist.txt")),
 ];
 
-pub type Stamp = [Option<(SystemTime, u64)>; 3];
+pub type Stamp = [Option<(SystemTime, u64)>; 4];
 
 pub fn stamp(dir: &Path) -> Stamp {
-    FILES.map(|(file, _)| {
+    let meta = |file: &str| {
         let m = dir.join(file).metadata().ok()?;
         Some((m.modified().ok()?, m.len()))
-    })
+    };
+    [
+        meta(FILES[0].0),
+        meta(FILES[1].0),
+        meta(FILES[2].0),
+        meta(AUTO_FILE),
+    ]
 }
 
 pub fn ensure_files(dir: &Path) -> io::Result<()> {
@@ -233,24 +242,35 @@ impl Index {
         self.lookup_fuzzy_core(raw_bare, &core, max_d)
     }
 
-    fn lookup_alias(&self, key: &str) -> Lookup<'_> {
+    fn lookup_exact_or_alias(&self, key: &str) -> Lookup<'_> {
+        if let Some(canon) = self.names.get(key) {
+            return Lookup::Unique(canon);
+        }
         self.aliases
             .get(key)
             .map_or(Lookup::Missing, Lookup::from_entry)
     }
 
     fn lookup_fuzzy_core(&self, raw: &str, core: &str, max_d: usize) -> Lookup<'_> {
-        // A damaged clan tag can expose a manual alias only after the initial lookup.
+        // Canonical names take precedence over aliases even when a damaged clan tag
+        // exposes the nickname only after the initial lookup.
+        let lower = raw.to_ascii_lowercase();
+        if let Some(canon) = self.names.get(&lower) {
+            return Lookup::Unique(canon);
+        }
         if !self.aliases.is_empty() {
-            if let Some(entry) = self.aliases.get(&raw.to_ascii_lowercase()) {
+            if let Some(entry) = self.aliases.get(&lower) {
                 return Lookup::from_entry(entry);
             }
         }
         let len = core.len();
         let mut best: Option<(usize, &str)> = None;
         let mut second_d = usize::MAX;
-        let lo = len.saturating_sub(2).max(4);
-        let hi = len + 2;
+        // Min edit cost per extra/missing stuttered char is 1, so inspect up to max_d + 1
+        // length delta to include valid stuttered matches and competing runner-ups.
+        let delta = max_d + 1;
+        let lo = len.saturating_sub(delta).max(4);
+        let hi = len + delta;
         for bl in lo..=hi {
             let Some(entries) = self.buckets.get(&bl) else {
                 continue;
@@ -364,13 +384,28 @@ impl Lists {
         }
 
         // Tier 2: approximate OCR match, including damaged clan brackets.
+        let mut tier2_prefix: Option<String> = None;
         if matches!(best, Lookup::Missing) {
             let stripped = strip_clan_prefix(trimmed);
+            if stripped != name {
+                if let Some(raw_prefix) = trimmed.strip_suffix(stripped) {
+                    let tag_raw = raw_prefix
+                        .trim()
+                        .trim_start_matches(['[', '('])
+                        .trim_end_matches([']', ')', '/', '!', '|'])
+                        .trim();
+                    if (2..=5).contains(&tag_raw.len())
+                        && tag_raw.bytes().all(|b| b.is_ascii_alphanumeric())
+                    {
+                        tier2_prefix = Some(format!("[{tag_raw}] "));
+                    }
+                }
+            }
             if stripped != name && valid(stripped) {
                 let key = stripped.to_ascii_lowercase();
-                best = self.dictionary.lookup_alias(&key);
+                best = self.dictionary.lookup_exact_or_alias(&key);
                 if own {
-                    best = self.mates.lookup_alias(&key).merge(best);
+                    best = self.mates.lookup_exact_or_alias(&key).merge(best);
                 }
             }
             if matches!(best, Lookup::Missing) {
@@ -382,7 +417,11 @@ impl Lists {
         }
 
         match best {
-            Lookup::Unique(found) if found != name => Some(format!("{prefix}{found}")),
+            Lookup::Unique(found) => {
+                let out_prefix = tier2_prefix.as_deref().unwrap_or(prefix);
+                let out = format!("{out_prefix}{found}");
+                (out != trimmed).then_some(out)
+            }
             Lookup::Missing if !trimmed.contains(']') => {
                 self.recover_glued_tag(trimmed.strip_prefix('[')?, own)
             }
@@ -743,7 +782,7 @@ mod tests {
             dictionary: Index::parse("CedarFox = CedarF0x\nPineOne = ShortA\nTwinOne = DupAlias\nTwinTwo = DupAlias"),
             ..Default::default()
         };
-        assert_eq!(lists.corrected("[AB|ShortA", false, false).as_deref(), Some("PineOne"));
+        assert_eq!(lists.corrected("[AB|ShortA", false, false).as_deref(), Some("[AB] PineOne"));
         assert_eq!(lists.corrected("[ABlCedarF0x", false, true).as_deref(), Some("[AB] CedarFox"));
         assert_eq!(lists.corrected("[AB|DupAlias", false, true), None);
 
@@ -812,5 +851,39 @@ mod tests {
         conflict_lists.apply(&mut teams, &mut events, &mut [], None);
         assert_eq!(teams[0].players[0].name, "AlphaAlias");
         assert_eq!(events[0].attacker_name.as_deref(), Some("AlphaAlias"));
+    }
+
+    #[test]
+    fn auto_names_bom_names_before_aliases_and_stuttered_margin() {
+        // 1) AutoNames::load tolerates UTF-8 BOM
+        let dir = std::env::temp_dir().join(format!("pubg_matchlog_bom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(AUTO_FILE),
+            "\u{FEFF}{\"player\":\"Hero\",\"last_sync\":100,\"processed\":[],\"names\":[[\"Alpha\",100]]}",
+        )
+        .unwrap();
+        let loaded = AutoNames::load(&dir).unwrap();
+        assert_eq!(loaded.player, "Hero");
+        assert_eq!(loaded.names.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2) Exact canonical name beats alias on damaged clan bracket
+        let lists = Lists {
+            dictionary: Index::parse("CedarFox\nOtherNick = CedarFox"),
+            ..Default::default()
+        };
+        assert_eq!(
+            lists.corrected("[AB|CedarFox", false, true).as_deref(),
+            Some("[AB] CedarFox")
+        );
+
+        // 3) Stuttered runner-up at len + (max_d + 1) blocks ambiguous fuzzy match
+        let wide = Lists {
+            dictionary: Index::parse("Koezyocob\nKoezyoccoobb"),
+            ..Default::default()
+        };
+        assert_eq!(wide.corrected("Koezyocoob", false, true), None);
     }
 }
