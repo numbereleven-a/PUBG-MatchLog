@@ -2415,7 +2415,7 @@ dependencies = [
 
 [[package]]
 name = "pubg-matchlog"
-version = "0.9.8"
+version = "0.9.90"
 dependencies = [
  "image",
  "libloading 0.9.1",

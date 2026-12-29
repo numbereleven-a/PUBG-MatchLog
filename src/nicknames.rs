@@ -3,7 +3,10 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+use std::thread;
+use std::time::{Duration, SystemTime};
 
 use crate::tracker::{
     distinct_clean_trailing_digits, normalize_nick_core, ocr_weighted_distance, strip_clan_prefix,
@@ -22,14 +25,60 @@ pub struct AutoNames {
     pub names: Vec<(String, u64)>,
 }
 
+fn read_bytes_with_retry(path: &Path) -> io::Result<Vec<u8>> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::read(path) {
+            Ok(data) => return Ok(data),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("read failed")))
+}
+
+fn read_text_with_retry(path: &Path) -> io::Result<String> {
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::read_to_string(path) {
+            Ok(text) => return Ok(text),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(e),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("read failed")))
+}
+
 impl AutoNames {
     pub fn load(dir: &Path) -> io::Result<Self> {
-        match fs::read(dir.join(AUTO_FILE)) {
+        match read_bytes_with_retry(&dir.join(AUTO_FILE)) {
             Ok(data) => {
                 let clean = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&data);
-                serde_json::from_slice(clean).map_err(io::Error::other)
+                serde_json::from_slice(clean).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn load_or_quarantine(dir: &Path) -> io::Result<Self> {
+        match Self::load(dir) {
+            Ok(v) => Ok(v),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                crate::match_store::quarantine_corrupt_file(&dir.join(AUTO_FILE))
+                    .map_err(io::Error::other)?;
+                Ok(Self::default())
+            }
             Err(e) => Err(e),
         }
     }
@@ -96,6 +145,10 @@ pub fn bare(s: &str) -> &str {
         .map_or(name, |(_, n)| n.trim())
 }
 
+fn bare_stripped(s: &str) -> &str {
+    strip_clan_prefix(s)
+}
+
 pub fn valid(s: &str) -> bool {
     (3..=32).contains(&s.len())
         && s.bytes()
@@ -118,6 +171,8 @@ fn optical(key: &str) -> String {
         .replace("vv", "w")
 }
 
+static NEXT_INDEX_NONCE: AtomicU64 = AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct Index {
     names: HashMap<String, String>,
@@ -126,6 +181,7 @@ pub struct Index {
     /// Canonical names bucketed by `normalize_nick_core(name).len()` for fast OCR-weighted lookup.
     buckets: HashMap<usize, Vec<(String, String)>>,
     skipped: usize,
+    nonce: u64,
 }
 
 fn push_bucket(buckets: &mut HashMap<usize, Vec<(String, String)>>, canonical: &str) {
@@ -174,7 +230,10 @@ impl<'a> Lookup<'a> {
 
 impl Index {
     pub(crate) fn parse(text: &str) -> Self {
-        let mut out = Self::default();
+        let mut out = Self {
+            nonce: NEXT_INDEX_NONCE.fetch_add(1, Ordering::Relaxed),
+            ..Self::default()
+        };
         for row in lines(text) {
             let (raw, variants) = row.split_once('=').unwrap_or((row, ""));
             let name = bare(raw);
@@ -307,9 +366,12 @@ pub struct Lists {
     pub watch: Vec<String>,
     skipped: usize,
     auto_count: usize,
+    auto_names: Vec<String>,
     last_sync: u64,
     sync_player: String,
     auto_error: bool,
+    auto_transient_error: bool,
+    cache: RwLock<(u64, HashMap<(String, bool, bool), Option<String>>)>,
 }
 
 impl Lists {
@@ -317,19 +379,56 @@ impl Lists {
         self.dictionary.names.is_empty() && self.mates.names.is_empty()
     }
 
+    pub fn has_transient_auto_error(&self) -> bool {
+        self.auto_transient_error
+    }
+
     pub fn load(dir: &Path) -> io::Result<Self> {
+        Self::load_with_prev(dir, None)
+    }
+
+    pub fn load_with_prev(dir: &Path, prev: Option<&Self>) -> io::Result<Self> {
         ensure_files(dir)?;
-        let read = |i: usize| fs::read_to_string(dir.join(FILES[i].0));
+        let read = |i: usize| read_text_with_retry(&dir.join(FILES[i].0));
         let mut dictionary = Index::parse(&read(0)?);
-        let auto = AutoNames::load(dir);
-        let auto_error = auto.is_err();
-        let auto = auto.unwrap_or_default();
+        let auto_res = AutoNames::load(dir);
+        let (auto_error, auto_transient_error, auto_list, last_sync, sync_player) = match auto_res {
+            Ok(auto) => (
+                false,
+                false,
+                auto.names
+                    .into_iter()
+                    .take(AUTO_LIMIT)
+                    .map(|(n, _)| n)
+                    .collect::<Vec<_>>(),
+                auto.last_sync,
+                auto.player,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                (true, false, Vec::new(), 0, String::new())
+            }
+            Err(_) => {
+                if let Some(p) = prev {
+                    (
+                        true,
+                        true,
+                        p.auto_names.clone(),
+                        p.last_sync,
+                        p.sync_player.clone(),
+                    )
+                } else {
+                    (true, true, Vec::new(), 0, String::new())
+                }
+            }
+        };
         let manual_count = dictionary.names.len();
-        for (name, _) in auto.names.into_iter().take(AUTO_LIMIT) {
+        let mut kept_auto = Vec::with_capacity(auto_list.len());
+        for name in auto_list.into_iter().take(AUTO_LIMIT) {
             let key = name.to_ascii_lowercase();
             if valid(&name) && !dictionary.names.contains_key(&key) && !dictionary.aliases.contains_key(&key) {
                 index(&mut dictionary.shapes, optical(&key), &name);
                 push_bucket(&mut dictionary.buckets, &name);
+                kept_auto.push(name.clone());
                 dictionary.names.insert(key, name);
             }
         }
@@ -350,9 +449,12 @@ impl Lists {
             watch: watch.into_values().collect(),
             skipped,
             auto_count,
-            last_sync: auto.last_sync,
-            sync_player: auto.player,
+            auto_names: kept_auto,
+            last_sync,
+            sync_player,
             auto_error,
+            auto_transient_error,
+            cache: RwLock::new((0, HashMap::new())),
         })
     }
 
@@ -362,11 +464,36 @@ impl Lists {
             "watch":self.watch, "skipped":self.skipped})
     }
 
+    fn cache_nonce(&self) -> u64 {
+        self.dictionary.nonce ^ self.mates.nonce.rotate_left(32)
+    }
+
     pub fn corrected(&self, raw: &str, own: bool, repeated: bool) -> Option<String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.starts_with("Player#") {
             return None;
         }
+        let nonce = self.cache_nonce();
+        let cache_key = (trimmed.to_owned(), own, repeated);
+        if let Ok(guard) = self.cache.read() {
+            if guard.0 == nonce {
+                if let Some(hit) = guard.1.get(&cache_key) {
+                    return hit.clone();
+                }
+            }
+        }
+        let computed = self.corrected_uncached(trimmed, own, repeated);
+        if let Ok(mut guard) = self.cache.write() {
+            if guard.0 != nonce || guard.1.len() >= 8192 {
+                guard.0 = nonce;
+                guard.1.clear();
+            }
+            guard.1.insert(cache_key, computed.clone());
+        }
+        computed
+    }
+
+    fn corrected_uncached(&self, trimmed: &str, own: bool, repeated: bool) -> Option<String> {
         let name = bare(trimmed);
         if name.is_empty() {
             return None;
@@ -464,6 +591,17 @@ impl Lists {
         roster: &mut [String],
         recent: Option<&mut [TeamCard]>,
     ) {
+        self.apply_with_my_nick(teams, events, roster, recent, None);
+    }
+
+    pub fn apply_with_my_nick(
+        &self,
+        teams: &mut [TeamCard],
+        events: &mut [MatchEvent],
+        roster: &mut [String],
+        recent: Option<&mut [TeamCard]>,
+        my_nick: Option<&mut String>,
+    ) {
         if self.empty() {
             return;
         }
@@ -489,8 +627,10 @@ impl Lists {
                 let repeats = counts.get(&(team.id, name.as_str())).copied().unwrap_or(0) >= 2;
                 let replacement = self.corrected(name, team.is_mine, repeats);
                 for value in [Some(name), replacement.as_ref()].into_iter().flatten() {
-                    let k = (team.id, bare(value).to_ascii_lowercase());
-                    if value != name && bare(name).eq_ignore_ascii_case(bare(value)) {
+                    let k = (team.id, bare_stripped(value).to_ascii_lowercase());
+                    if value != name
+                        && bare_stripped(name).eq_ignore_ascii_case(bare_stripped(value))
+                    {
                         continue;
                     }
                     if !occupied.insert(k.clone()) {
@@ -503,20 +643,73 @@ impl Lists {
             }
         }
         let mut changes = HashMap::new();
+        let mut mine_bare_changes: HashMap<String, Option<String>> = HashMap::new();
         for (i, j, new) in edits {
             let team = &mut teams[i];
             let old = &mut team.players[j].name;
-            if conflicts.contains(&(team.id, bare(&new).to_ascii_lowercase()))
-                || conflicts.contains(&(team.id, bare(old).to_ascii_lowercase()))
+            if conflicts.contains(&(team.id, bare_stripped(&new).to_ascii_lowercase()))
+                || conflicts.contains(&(team.id, bare_stripped(old).to_ascii_lowercase()))
             {
                 continue;
             }
             if team.is_mine {
-                for nick in roster.iter_mut().filter(|n| *n == old) {
-                    nick.clone_from(&new);
+                let old_bare_key = bare_stripped(old).to_ascii_lowercase();
+                let new_bare = bare_stripped(&new).to_owned();
+                mine_bare_changes
+                    .entry(old_bare_key.clone())
+                    .and_modify(|v| {
+                        if v.as_deref() != Some(new_bare.as_str()) {
+                            *v = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(new_bare.clone()));
+                for nick in roster.iter_mut() {
+                    let nick_bare = bare_stripped(nick);
+                    if *nick == *old {
+                        nick.clone_from(&new);
+                    } else if nick_bare.eq_ignore_ascii_case(&old_bare_key) {
+                        let trimmed = nick.trim();
+                        let prefix = trimmed.strip_suffix(nick_bare).unwrap_or("");
+                        *nick = format!("{prefix}{new_bare}");
+                    }
                 }
             }
             changes.insert((team.id, std::mem::replace(old, new.clone())), new);
+        }
+        if let Some(nick) = my_nick {
+            let my_bare = bare_stripped(nick);
+            if let Some(new) = mine_teams
+                .iter()
+                .find_map(|&tid| changes.get(&(tid, nick.clone())))
+            {
+                nick.clone_from(new);
+            } else if let Some(Some(new_bare)) =
+                mine_bare_changes.get(&my_bare.to_ascii_lowercase())
+            {
+                let trimmed = nick.trim();
+                let prefix = trimmed.strip_suffix(my_bare).unwrap_or("");
+                *nick = format!("{prefix}{new_bare}");
+            } else {
+                let present_on_mine = teams.iter().filter(|t| t.is_mine).any(|t| {
+                    t.players
+                        .iter()
+                        .any(|p| bare_stripped(&p.name).eq_ignore_ascii_case(my_bare))
+                });
+                if !present_on_mine {
+                    if let Some(new) = self.corrected(nick, true, true) {
+                        let new_bare = bare_stripped(&new).to_ascii_lowercase();
+                        let old_bare = my_bare.to_ascii_lowercase();
+                        let blocked = mine_teams.iter().any(|&tid| {
+                            let new_k = (tid, new_bare.clone());
+                            let old_k = (tid, old_bare.clone());
+                            conflicts.contains(&new_k) || conflicts.contains(&old_k)
+                        });
+                        if !blocked {
+                            *nick = new;
+                        }
+                    }
+                }
+            }
         }
         // Snapshot event occurrence counts (owned keys so we can mutate `events` in place).
         let mut ev_counts: HashMap<(u8, String), usize> = HashMap::new();
@@ -535,9 +728,10 @@ impl Lists {
                 } else {
                     let reps = ev_counts.get(&(id, name.clone())).copied().unwrap_or(0) >= 2;
                     if let Some(new) = self.corrected(name, mine_teams.contains(&id), reps) {
-                        if !conflicts.contains(&(id, bare(&new).to_ascii_lowercase()))
-                            && !conflicts.contains(&(id, bare(name).to_ascii_lowercase()))
-                        {
+                        let new_k = (id, bare_stripped(&new).to_ascii_lowercase());
+                        let old_k = (id, bare_stripped(name).to_ascii_lowercase());
+                        let collides = new_k != old_k && occupied.contains(&new_k);
+                        if !collides && !conflicts.contains(&new_k) && !conflicts.contains(&old_k) {
                             *name = new;
                         }
                     }
@@ -555,9 +749,10 @@ impl Lists {
                 if let Some(new) =
                     self.corrected(&event.victim_name, mine_teams.contains(&id), reps)
                 {
-                    if !conflicts.contains(&(id, bare(&new).to_ascii_lowercase()))
-                        && !conflicts.contains(&(id, bare(&event.victim_name).to_ascii_lowercase()))
-                    {
+                    let new_k = (id, bare_stripped(&new).to_ascii_lowercase());
+                    let old_k = (id, bare_stripped(&event.victim_name).to_ascii_lowercase());
+                    let collides = new_k != old_k && occupied.contains(&new_k);
+                    if !collides && !conflicts.contains(&new_k) && !conflicts.contains(&old_k) {
                         event.victim_name = new;
                     }
                 }
@@ -885,5 +1080,301 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(wide.corrected("Koezyocoob", false, true), None);
+
+        // 4) apply_with_my_nick matches own-team conflicts/repeats and corrects when no own card exists yet
+        let my_lists = Lists {
+            mates: Index::parse("Koezyocob_00795"),
+            ..Default::default()
+        };
+        let mut my_nick = Some("Koezyocob_C079S".to_string());
+        my_lists.apply_with_my_nick(&mut [], &mut [], &mut [], None, my_nick.as_mut());
+        assert_eq!(my_nick.as_deref(), Some("Koezyocob_00795"));
+
+        // Single-occurrence 7-char dictionary entry (not mates) keeps my_nick aligned with team card
+        let single_lists = Lists {
+            dictionary: Index::parse("cgmkvce"),
+            ..Default::default()
+        };
+        let mut own_teams = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "cqmkvce".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut single_my = Some("cqmkvce".to_string());
+        single_lists.apply_with_my_nick(
+            &mut own_teams,
+            &mut [],
+            &mut [],
+            None,
+            single_my.as_mut(),
+        );
+        assert_eq!(own_teams[0].players[0].name, "cqmkvce");
+        assert_eq!(single_my.as_deref(), Some("cqmkvce"));
+
+        // Bare my_nick matches clan-tagged own team card in both directions (corrects & preserves)
+        let mut clan_team = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "[CLN] Koezyocob_C079S".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut bare_my = Some("Koezyocob_C079S".to_string());
+        my_lists.apply_with_my_nick(&mut clan_team, &mut [], &mut [], None, bare_my.as_mut());
+        assert_eq!(clan_team[0].players[0].name, "[CLN] Koezyocob_00795");
+        assert_eq!(bare_my.as_deref(), Some("Koezyocob_00795"));
+
+        let mut clan_single = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "[CLN] cqmkvce".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut bare_single = Some("cqmkvce".to_string());
+        single_lists.apply_with_my_nick(
+            &mut clan_single,
+            &mut [],
+            &mut [],
+            None,
+            bare_single.as_mut(),
+        );
+        assert_eq!(clan_single[0].players[0].name, "[CLN] cqmkvce");
+        assert_eq!(bare_single.as_deref(), Some("cqmkvce"));
+
+        // 4c) my_nick converges when own team card already holds the canonical spelling, and damaged clan brackets stay synced
+        let mut already_canon = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "[CLN] Koezyocob_00795".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut noisy_my = Some("Koezyocob_C079S".to_string());
+        my_lists.apply_with_my_nick(&mut already_canon, &mut [], &mut [], None, noisy_my.as_mut());
+        assert_eq!(noisy_my.as_deref(), Some("Koezyocob_00795"));
+
+        let mut damaged_clan = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "[CLN|Koezyocob_C079S".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut damaged_roster = vec!["Koezyocob_C079S".to_string()];
+        let mut damaged_my = Some("Koezyocob_C079S".to_string());
+        my_lists.apply_with_my_nick(
+            &mut damaged_clan,
+            &mut [],
+            &mut damaged_roster,
+            None,
+            damaged_my.as_mut(),
+        );
+        assert_eq!(damaged_clan[0].players[0].name, "[CLN] Koezyocob_00795");
+        assert_eq!(damaged_roster, vec!["Koezyocob_00795".to_string()]);
+        assert_eq!(damaged_my.as_deref(), Some("Koezyocob_00795"));
+
+        let mut damaged_single = vec![TeamCard {
+            id: 4,
+            is_mine: true,
+            players: vec![crate::tracker::PlayerCard {
+                name: "(CLN) cqmkvce".into(),
+                status: "alive".into(),
+                kills: 1,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 1,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 1,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut damaged_single_my = Some("cqmkvce".to_string());
+        single_lists.apply_with_my_nick(
+            &mut damaged_single,
+            &mut [],
+            &mut [],
+            None,
+            damaged_single_my.as_mut(),
+        );
+        assert_eq!(damaged_single[0].players[0].name, "(CLN) cqmkvce");
+        assert_eq!(damaged_single_my.as_deref(), Some("cqmkvce"));
+
+        // 4d) events fallback loop uses bare_stripped consistently for occupied & conflicts
+        let ev_lists = Lists {
+            dictionary: Index::parse("CedarFox\nMossTre"),
+            ..Default::default()
+        };
+        let make_ev = |vic_team: u8, vic_name: &str| MatchEvent {
+            id: 1,
+            ts_label: "00:01".into(),
+            at_ms: 1000,
+            last_seen_ms: Some(1000),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.9,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(1, 2)],
+            attacker_team: Some(1),
+            attacker_name: Some("OtherOne".into()),
+            victim_team: vic_team,
+            victim_name: vic_name.into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        };
+        let mut t_cedar = vec![TeamCard {
+            id: 5,
+            is_mine: false,
+            players: vec![crate::tracker::PlayerCard {
+                name: "[CLN] CedarFox".into(),
+                status: "dead".into(),
+                kills: 0,
+                knocks: 0,
+                weapon: None,
+                knocked_secs: None,
+            }],
+            total_kills: 0,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 1,
+            estimated_alive: 0,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "wiped".into(),
+        }];
+        let mut ev_cedar = vec![make_ev(5, "[CLN|CedarFox"), make_ev(5, "[CLN] | CedarFox")];
+        ev_lists.apply(&mut t_cedar, &mut ev_cedar, &mut [], None);
+        assert_eq!(ev_cedar[0].victim_name, "[CLN] CedarFox");
+        assert_eq!(ev_cedar[1].victim_name, "[CLN] CedarFox");
+
+        let mut t_conflict = vec![TeamCard {
+            id: 5,
+            is_mine: false,
+            players: vec![
+                crate::tracker::PlayerCard {
+                    name: "[CLN] M0ssTre".into(),
+                    status: "alive".into(),
+                    kills: 0,
+                    knocks: 0,
+                    weapon: None,
+                    knocked_secs: None,
+                },
+                crate::tracker::PlayerCard {
+                    name: "M0ssTre".into(),
+                    status: "alive".into(),
+                    kills: 0,
+                    knocks: 0,
+                    weapon: None,
+                    knocked_secs: None,
+                },
+            ],
+            total_kills: 0,
+            last_activity_ms: 1000,
+            knocked_count: 0,
+            dead_count: 0,
+            estimated_alive: 2,
+            unknown_slots: 0,
+            confirmed_unknown_alive: false,
+            category: "alive".into(),
+        }];
+        let mut ev_conflict = vec![make_ev(5, "[CLN|M0ssTre"), make_ev(5, "[CLN|M0ssTre")];
+        ev_lists.apply(&mut t_conflict, &mut ev_conflict, &mut [], None);
+        assert_eq!(ev_conflict[0].victim_name, "[CLN|M0ssTre");
+
+        // 5) Corrupt nicknames.auto.json still lets Lists::load_with_prev apply fresh manual edits without transient loop
+        let qdir = std::env::temp_dir().join(format!("pubg_matchlog_autoq_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&qdir);
+        std::fs::create_dir_all(&qdir).unwrap();
+        std::fs::write(qdir.join(AUTO_FILE), "{broken").unwrap();
+        std::fs::write(qdir.join(FILES[0].0), "ManualHero\n").unwrap();
+        let loaded = Lists::load_with_prev(&qdir, None).unwrap();
+        assert!(!loaded.has_transient_auto_error());
+        assert!(loaded.info()["auto_error"].as_bool().unwrap());
+        assert_eq!(loaded.corrected("Manua1Hero", false, true).as_deref(), Some("ManualHero"));
+        let recovered = AutoNames::load_or_quarantine(&qdir).unwrap();
+        assert!(recovered.names.is_empty());
+        assert!(qdir.join(format!("{AUTO_FILE}.corrupt")).is_file());
+        let _ = std::fs::remove_dir_all(&qdir);
     }
 }

@@ -1698,7 +1698,7 @@
         </div>
         </div>
         <div id="setPaneHotkeys" class="set-pane hidden">
-          <div class="hk-grid-note" data-i18n="hkHint">Нажми на кнопку и введи комбинацию: Ctrl/Alt/Shift + клавиша, одиночные F1–F24 или Numpad 0–9 / + / - / * / /. Esc — отмена.</div>
+          <div class="hk-grid-note" data-i18n="hkHint">Нажми на кнопку и введи комбинацию: Ctrl/Alt/Shift/Win + клавиша, одиночные F1–F24 или Numpad 0–9 / + / - / * / / / .. Esc — отмена.</div>
           <div id="hkErrors" class="sub" style="color:var(--danger);display:none;"></div>
 
           <div class="set-group">
@@ -2051,7 +2051,7 @@
         hkPauseName: 'Пауза / продолжить (Монитор / Видео)',
         hkSaveName: 'Сохранить текущий матч в JSON-архив',
         hkResetName: 'Сбросить текущий матч (Новый матч)',
-        hkHint: 'Нажми на кнопку и введи комбинацию: Ctrl/Alt/Shift + клавиша, одиночные F1–F24 или Numpad 0–9 / + / - / * / /. Esc — отмена.',
+        hkHint: 'Нажми на кнопку и введи комбинацию: Ctrl/Alt/Shift/Win + клавиша, одиночные F1–F24 или Numpad 0–9 / + / - / * / / / .. Esc — отмена.',
         hkPress: 'Нажми клавиши...',
         grpArchive: 'Определение матча и сбор логов (JSON)',
         setMidResetName: 'Сброс лога при смене Match ID',
@@ -2407,7 +2407,7 @@
         hkPauseName: 'Pause / Resume (Monitor / Video)',
         hkSaveName: 'Save Current Match to JSON Archive',
         hkResetName: 'Reset Current Match (New Match)',
-        hkHint: 'Click a button and press a combo: Ctrl/Alt/Shift + key, or standalone F1–F24 / Numpad 0–9 / + / - / * / /. Esc cancels.',
+        hkHint: 'Click a button and press a combo: Ctrl/Alt/Shift/Win + key, or standalone F1–F24 / Numpad 0–9 / + / - / * / / / .. Esc cancels.',
         hkPress: 'Press keys...',
         grpArchive: 'Match ID Detection & JSON Log Archive',
         setMidResetName: 'Reset Log on Match ID Change',
@@ -2851,12 +2851,16 @@
           renderImport();
           return;
         case 'lists':
-        case 'listError':
           toolsState.lists = data;
           if (data.watch) {
             toolsState.fileWatch = data.watch;
             toolsState.watchText = null;
           }
+          renderLists();
+          renderSync();
+          return;
+        case 'listError':
+          toolsState.lists = Object.assign({}, toolsState.lists || {}, data);
           renderLists();
           renderSync();
           return;
@@ -2993,7 +2997,7 @@
     function confirmed(button, action, run) {
       if (snap.settings.confirm_match_actions === false) { cancelConfirmation(); run(); return; }
       const now = performance.now();
-      if (pendingAction && pendingAction.action === action && (!button || !pendingAction.button || pendingAction.button === button)) {
+      if (pendingAction && pendingAction.action === action && pendingAction.button === button) {
         if (now - pendingAction.at >= 1000 && now - pendingAction.at < 6000) {
           cancelConfirmation();
           run();
@@ -3029,6 +3033,9 @@
         else sendIpc({ cmd: 'reset' });
       });
     }
+    function finishLobbyMatch(button) {
+      confirmed(button, 'finish_lobby:', () => sendIpc({ cmd: 'finish_lobby_match' }));
+    }
     function isTeamManuallyPinned(t) { return (t.id > 0 && ui.pinnedTeams.has(t.id)) || (t.players || []).some(p => isNickPinned(p.name)); }
     function teamColor(id, colors) {
       const rgb = colors?.[id];
@@ -3051,6 +3058,11 @@
         schedulePulseStopTimer(next);
       }
       ui.settingsRev += 1;
+      if (Object.prototype.hasOwnProperty.call(partial, 'layout')
+          || Object.prototype.hasOwnProperty.call(partial, 'hud_only_mode')
+          || partial.confirm_match_actions === false) {
+        cancelConfirmation();
+      }
       if (Object.prototype.hasOwnProperty.call(partial, 'check_for_updates') && !next.check_for_updates) {
         updateController?.abort();
       }
@@ -3060,11 +3072,19 @@
 
     function selectMonitor(index) {
       const idx = Math.max(0, Number(index) || 0);
+      if (snap.video) {
+        ui.showExcluded = false;
+        ui.selectedTeam = null;
+        ui.pinnedTeams.clear();
+        ui.pinnedNicks.clear();
+        cancelConfirmation();
+      }
       snap.mode = 'monitor';
       snap.video = null;
       snap.active_monitor_index = idx;
       snap.settings = Object.assign({}, snap.settings, { mode: 'monitor', monitor_index: idx });
       ui.settingsRev += 1;
+      ui.pendingModeSwitchRev = ui.settingsRev;
       render(true);
       sendIpc({ cmd: 'select_monitor', monitor_index: idx, settings_rev: ui.settingsRev });
     }
@@ -3132,6 +3152,11 @@
 
     function resetSettings() {
       cancelHotkeyRecord();
+      if (ui.pulseSaveTimer) {
+        clearTimeout(ui.pulseSaveTimer);
+        ui.pulseSaveTimer = null;
+      }
+      ui.pendingPulsePatch = {};
       if (!toolsState.sync?.busy) {
         toolsState.sync = null;
         renderSync();
@@ -3153,9 +3178,9 @@
         document.getElementById('apiPlayer').value = snap.settings.auto_sync_player || watchNick(snap.my_nick || snap.settings.my_nickname?.split(/[,;\n]/)[0]);
       }
     }
-    function openSettings() { ui.settingsOpen = true; document.getElementById('settingsModal').classList.add('open'); setSettingsTab(ui.settingsTab || 'general'); renderSettings(); }
+    function openSettings() { cancelConfirmation(); ui.settingsOpen = true; document.getElementById('settingsModal').classList.add('open'); setSettingsTab(ui.settingsTab || 'general'); renderSettings(); }
     function closeSettings() { cancelHotkeyRecord(); ui.settingsOpen = false; document.getElementById('apiKey').value = ''; document.getElementById('settingsModal').classList.remove('open'); }
-    function openDonateModal() { ui.donateOpen = true; document.getElementById('donateModal').classList.add('open'); }
+    function openDonateModal() { cancelHotkeyRecord(); ui.donateOpen = true; document.getElementById('donateModal').classList.add('open'); }
     function closeDonateModal() { ui.donateOpen = false; document.getElementById('donateModal').classList.remove('open'); }
     async function copyDonateAddress() {
       const address = document.getElementById('donateAddress');
@@ -3177,6 +3202,7 @@
     }
 
     function setActiveTab(tab) {
+      cancelConfirmation();
       ui.activeTab = tab;
       if (tab === 'analytics') {
         loadAnalytics();
@@ -3378,12 +3404,25 @@
     }
     function parseTimeToSecs(raw) {
       const s = String(raw || '').trim();
-      if (!s) return 0;
-      const parts = s.split(':').map(x => parseInt(x.trim(), 10));
-      if (parts.some(n => Number.isNaN(n) || n < 0)) return 0;
-      if (parts.length === 1) return parts[0];
-      if (parts.length === 2) return parts[0] * 60 + parts[1];
-      return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      if (!s) return null;
+      const MAX_SEEK_SECS = 604800;
+      if (/^\d+$/.test(s)) {
+        const secs = Number(s);
+        return Number.isFinite(secs) ? Math.min(MAX_SEEK_SECS, Math.trunc(secs)) : MAX_SEEK_SECS;
+      }
+      const m = s.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
+      if (!m) return null;
+      let total;
+      if (m[3] !== undefined) {
+        const h = Number(m[1]), min = Number(m[2]), sec = Number(m[3]);
+        if (min >= 60 || sec >= 60) return null;
+        total = h * 3600 + min * 60 + sec;
+      } else {
+        const min = Number(m[1]), sec = Number(m[2]);
+        if (sec >= 60) return null;
+        total = min * 60 + sec;
+      }
+      return Number.isFinite(total) ? Math.min(MAX_SEEK_SECS, Math.trunc(total)) : MAX_SEEK_SECS;
     }
     function formatSecs(sec) {
       const s = Math.max(0, Math.floor(sec || 0));
@@ -3393,7 +3432,9 @@
     }
     function seekVideo() {
       const inp = document.getElementById('seekInput');
-      sendIpc({ cmd: 'video_seek', seek_sec: parseTimeToSecs(inp ? inp.value : '') });
+      const secs = parseTimeToSecs(inp ? inp.value : '');
+      if (secs === null) return;
+      sendIpc({ cmd: 'video_seek', seek_sec: secs });
     }
 
     function setFormat(f) { patchSettings({ format: f }); }
@@ -3452,10 +3493,16 @@
     window.applySnapshot = function(data) {
       const localSettings = snap.settings;
       const localMode = snap.mode;
+      const localVideo = snap.video;
       const localTeamSize = snap.team_size;
       const prevArchiveDir = snap.archive_dir_resolved || '';
       const incomingRev = (data && typeof data.settings_rev === 'number') ? data.settings_rev : 0;
       if (incomingRev > ui.settingsRev) ui.settingsRev = incomingRev;
+      if (incomingRev >= (ui.pendingModeSwitchRev || 0)) ui.pendingModeSwitchRev = 0;
+      if (ui.pendingModeSwitchRev && incomingRev < ui.pendingModeSwitchRev
+          && Boolean(data.video) !== Boolean(localVideo)) {
+        return;
+      }
       const matchSwitched = (snap.match_id && snap.match_id !== data.match_id)
         || snap.video?.file !== data.video?.file
         || ((snap.events?.length || 0) > 0 && !(data.events?.length));
@@ -3473,8 +3520,11 @@
       snap = data;
       if (incomingRev < ui.settingsRev && localSettings) {
         snap.settings = localSettings;
-        snap.mode = localMode;
         snap.team_size = localTeamSize;
+        if (ui.pendingModeSwitchRev && incomingRev < ui.pendingModeSwitchRev) {
+          snap.mode = localMode;
+          snap.video = localVideo;
+        }
       } else if (ui.pulseSaveTimer && ui.pendingPulsePatch && Object.keys(ui.pendingPulsePatch).length > 0) {
         snap.settings = Object.assign({}, snap.settings, ui.pendingPulsePatch);
       }
@@ -3536,7 +3586,10 @@
     function renderMatchIdSlot(slotEl, visible, st) {
       if (!slotEl) return;
       slotEl.classList.toggle('hidden', !visible);
-      if (!visible) return;
+      if (!visible) {
+        if (pendingAction?.button && slotEl.contains(pendingAction.button)) cancelConfirmation();
+        return;
+      }
 
       const curId = snap.match_id || '';
       const newId = snap.detected_new_match_id || '';
@@ -3553,7 +3606,7 @@
         html += `<span class="match-pill idle">${esc(tr('idleLobby'))}</span>`;
       } else if (snap.match_status === 'lobby' && !newId) {
         const lobCls = stillPulsing ? 'new-match-btn pulsing' : 'new-match-btn';
-        html += `<button class="${lobCls}" data-confirm-action="reset:" title="${esc(tr('lobby_observed'))}" onclick="resetMatch(this)">${esc(tr('finishLobby'))}${curId ? ' #' + esc(curId) : ''}</button>`;
+        html += `<button class="${lobCls}" data-confirm-action="finish_lobby:" title="${esc(tr('lobby_observed'))}" onclick="finishLobbyMatch(this)">${esc(tr('finishLobby'))}${curId ? ' #' + esc(curId) : ''}</button>`;
       } else if (curId) {
         const stKey = snap.match_status === 'resumed' ? 'matchResumed' : (snap.match_status === 'new' ? 'matchNew' : 'matchActive');
         const cls = 'match-pill' + (snap.match_status === 'resumed' ? ' resumed' : '');
@@ -3579,6 +3632,8 @@
           pendingAction.button = rebind;
           pendingAction.label = rebind.textContent;
           rebind.textContent = pendingAction.ready ? tr('clickConfirm') : tr('waitConfirm');
+        } else {
+          cancelConfirmation();
         }
       }
     }
@@ -3636,7 +3691,9 @@
       const candidates = teams.reduce((n, t) => n + (t.is_mine ? 0 : t.estimated_alive), 0);
       // The final opponent still needs positive identification, even if
       // only one tentative player was recorded during the match.
-      if (reliable && candidates <= cap && cap !== 1) return result;
+      // When sightings is null (no fresh HUD window yet, e.g. map/inventory gap or restore),
+      // keep normal cards intact as long as logged candidates do not exceed cap.
+      if ((sightings == null || reliable) && candidates <= cap && cap !== 1) return result;
       const full = reliable && count === cap;
       const project = t => {
         if (t.is_mine || t.category === 'wiped') return t;
@@ -3644,16 +3701,28 @@
         const players = t.players.map((p, i) => p.status === 'dead' || (reliable && named.has(`${t.id}/${i}`))
           ? p : {...p, estimate: full && !teamOnly ? 'excluded' : 'uncertain'});
         const known = players.filter(p => p.status !== 'dead' && !p.estimate);
+        const unexcludedNamed = players.filter(p => p.status !== 'dead' && p.estimate !== 'excluded').length;
+        const unnamedKnocks = Math.max(0, (t.knocked_count || 0) - t.players.filter(p => p.status === 'knocked').length);
+        const namedKnocks = players.filter(p => p.status === 'knocked' && p.estimate !== 'excluded').length;
         if (teamOnly) {
-          return {...t, players, estimated_alive: 1,
-            confirmed_unknown_alive: t.unknown_slots > 0 && players.every(p => p.status === 'dead'),
-            unknown_slots: Math.min(t.unknown_slots, 1),
+          const unk = Math.min(t.unknown_slots, 1);
+          const confirmedUnknown = t.unknown_slots > 0 && players.every(p => p.status === 'dead');
+          const knocked_count = full
+            ? Math.min(1, namedKnocks + (confirmedUnknown && t.unknown_slots === 1 ? unnamedKnocks : 0))
+            : Math.min(unexcludedNamed + unk, namedKnocks + unnamedKnocks);
+          return {...t, players, knocked_count, estimated_alive: 1,
+            confirmed_unknown_alive: confirmedUnknown,
+            unknown_slots: unk,
             category: data.team_size === 1 ? 'alive' : full || t.dead_count === data.team_size - 1 ? 'partial' : 'mixed'};
         }
         if (known.length === t.estimated_alive) return t;
         const category = !known.length ? (full ? 'excluded' : 'uncertain') : full ? 'partial' : 'mixed';
-        return {...t, players, category, estimated_alive: known.length,
-          unknown_slots: full ? 0 : t.unknown_slots, confirmed_unknown_alive: false};
+        const unk = full ? 0 : t.unknown_slots;
+        const knocked_count = full
+          ? namedKnocks
+          : Math.min(unexcludedNamed + unk, namedKnocks + unnamedKnocks);
+        return {...t, players, knocked_count, category, estimated_alive: known.length,
+          unknown_slots: unk, confirmed_unknown_alive: false};
       };
       result.seen = reliable ? count : null;
       result.teams = teams.map(project);
@@ -3843,7 +3912,7 @@
       document.getElementById('kpiPartial').textContent = teams.filter(t => t.category === 'partial' || (t.category === 'mixed' && t.dead_count > 0)).length;
       document.getElementById('kpiWiped').textContent = teams.filter(t => t.category === 'wiped').length;
       document.getElementById('kpiKnocksTotal').textContent = (snap.events || []).filter(e => e.action === 'knock').length;
-      document.getElementById('kpiKnocked').textContent = snap.teams.reduce((s, t) => s + t.knocked_count, 0);
+      document.getElementById('kpiKnocked').textContent = teams.reduce((s, t) => s + (t.knocked_count || 0), 0);
 
       if (ui.activeTab === 'match') {
         renderPinnedBar();
@@ -4256,7 +4325,13 @@
           stBg = 'var(--secondary)';
           stFg = 'var(--muted)';
         } else if (t.category === 'mixed') {
-          stText = `${t.estimated_alive} + ?`;
+          if (t.knocked_count > 0) {
+            stText = `${t.estimated_alive} + ? · ${tr('stKnock')}`;
+            stBg = 'rgba(245, 158, 11, 0.22)';
+            stFg = '#fbbf24';
+          } else {
+            stText = `${t.estimated_alive} + ?`;
+          }
         } else if (t.knocked_count > 0) {
           stText = `${t.estimated_alive}/${snap.team_size} · ${tr('stKnock')}`;
           stBg = 'rgba(245, 158, 11, 0.22)';
@@ -4284,7 +4359,7 @@
             extra = `<span class="chip-tag">${tr('chipTag')}</span>`;
           }
           if (p.estimate) {
-            if (p.status === 'alive') dotCol = 'var(--muted)';
+            if (p.status === 'alive' || p.estimate === 'excluded') dotCol = 'var(--muted)';
             extra += `<span title="${esc(tr('estimateHint'))}" style="color:var(--muted)">${p.estimate === 'excluded' ? '×' : '?'}</span>`;
           }
           const kHtml = p.kills > 0 ? `<span class="kbadge">${p.kills}K</span>` : '';
@@ -4296,7 +4371,7 @@
           return `
             <div class="prow ${pPinned ? 'pinned-player' : ''}">
               <div class="pleft">
-                <span class="pdot ${p.status === 'knocked' ? 'pulse' : ''}" style="background:${dotCol}"></span>
+                <span class="pdot ${p.status === 'knocked' && p.estimate !== 'excluded' ? 'pulse' : ''}" style="background:${dotCol}"></span>
                 <span class="${cls}" title="${esc(p.name)}">${esc(p.name)}</span>
                 ${extra}
               </div>
@@ -4432,6 +4507,7 @@
         const tip = `${m.date} · #${m.match_id} (${m.outcome}) · ${tr('tipChartMy')}:${m.my_kills}K/${m.my_knocks}Kn · ${tr('tipChartSquad')}:${m.squad_kills}K`;
         return `
           <circle cx="${cx}" cy="${yOf(m.squad_kills).toFixed(1)}" r="3.2" fill="#38bdf8"><title>${esc(tip)}</title></circle>
+          <circle cx="${cx}" cy="${yOf(m.my_knocks).toFixed(1)}" r="2.8" fill="#22c55e"><title>${esc(tip)}</title></circle>
           <circle cx="${cx}" cy="${yOf(m.my_kills).toFixed(1)}" r="3.8" fill="#fbbf24" stroke="#0e1116" stroke-width="1"><title>${esc(tip)}</title></circle>
         `;
       }).join('');
@@ -4468,7 +4544,8 @@
       const plotW = W - padL - padR, plotH = H - padT - padB;
       const maxY = Math.max(4, ...days.map(d => Math.max(d.matches, d.my_kills)));
       const slotW = plotW / Math.max(days.length, 1);
-      const barW = Math.min(26, Math.max(6, slotW * 0.34));
+      const gap = Math.min(1, slotW * 0.08);
+      const barW = Math.min(26, Math.max(1.5, slotW * 0.38));
       const yOf = (v) => padT + plotH - (v / maxY) * plotH;
 
       let grid = '';
@@ -4479,17 +4556,22 @@
         grid += `<text x="${padL - 5}" y="${y + 3}" text-anchor="end" fill="#8b949e" font-size="9">${val}</text>`;
       }
 
+      const step = Math.max(1, Math.ceil(days.length / 6));
       const bars = days.map((d, i) => {
         const cx = padL + i * slotW + slotW / 2;
         const mh = (d.matches / maxY) * plotH;
         const kh = (d.my_kills / maxY) * plotH;
         const tip = `${d.date}: ${d.matches} ${tr('tipChartMatches')} (${d.wins}W/${d.losses}L), ${d.my_kills} ${tr('tipChartKills')}, ${tr('tipChartSquad')} ${d.squad_kills}K`;
-        const lbl = days.length <= 10 || i === 0 || i === days.length - 1 || i % Math.ceil(days.length / 6) === 0
+        const showLbl = days.length <= 10
+          || i === 0
+          || i === days.length - 1
+          || (i % step === 0 && (days.length - 1 - i) >= Math.ceil(step * 0.6));
+        const lbl = showLbl
           ? `<text x="${cx}" y="${H - 4}" text-anchor="middle" fill="#8b949e" font-size="9">${esc(d.date.slice(5))}</text>`
           : '';
         return `
-          <rect x="${(cx - barW - 1).toFixed(1)}" y="${yOf(d.matches).toFixed(1)}" width="${barW.toFixed(1)}" height="${mh.toFixed(1)}" rx="2" fill="#3b82f6" opacity="0.85"><title>${esc(tip)}</title></rect>
-          <rect x="${(cx + 1).toFixed(1)}" y="${yOf(d.my_kills).toFixed(1)}" width="${barW.toFixed(1)}" height="${kh.toFixed(1)}" rx="2" fill="#fbbf24" opacity="0.9"><title>${esc(tip)}</title></rect>
+          <rect x="${(cx - barW - gap).toFixed(1)}" y="${yOf(d.matches).toFixed(1)}" width="${barW.toFixed(1)}" height="${mh.toFixed(1)}" rx="2" fill="#3b82f6" opacity="0.85"><title>${esc(tip)}</title></rect>
+          <rect x="${(cx + gap).toFixed(1)}" y="${yOf(d.my_kills).toFixed(1)}" width="${barW.toFixed(1)}" height="${kh.toFixed(1)}" rx="2" fill="#fbbf24" opacity="0.9"><title>${esc(tip)}</title></rect>
           ${lbl}
         `;
       }).join('');

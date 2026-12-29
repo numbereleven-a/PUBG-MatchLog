@@ -69,11 +69,17 @@ impl MatchEvent {
     }
 
     fn can_correct_cause(&self, cause: &Self, team_size: usize) -> bool {
-        self.confirmed_player_attack && self.last_seen() >= cause.last_seen()
-            && player_attack_fields(self.attacker_team, self.attacker_name.as_deref(),
-                self.weapon_name.as_deref(), &self.victim_name)
+        self.confirmed_player_attack
+            && player_attack_fields(
+                self.attacker_team,
+                self.attacker_name.as_deref(),
+                self.weapon_name.as_deref(),
+                &self.victim_name,
+            )
             && self.attacker_team.is_some_and(|id| !implausible_badge(id, team_size))
-            && self.victim_team == cause.victim_team && names_similar(&self.victim_name, &cause.victim_name)
+            && !implausible_badge(self.victim_team, team_size)
+            && (self.victim_team == cause.victim_team
+                || names_similar(&self.victim_name, &cause.victim_name))
     }
 
     // Resolve a zone/player disagreement identically for checkpoints and archives.
@@ -505,7 +511,7 @@ struct EnemySighting {
     at_ms: u64,
 }
 
-const ROW_GAP_MS: u64 = 1_800;
+pub(crate) const ROW_GAP_MS: u64 = 1_800;
 const HUD_GAP_MS: u64 = 4_000;
 
 fn same_knock_window(first: u64, last: u64, now: u64) -> bool {
@@ -513,8 +519,11 @@ fn same_knock_window(first: u64, last: u64, now: u64) -> bool {
 }
 
 fn same_knock_target(old: &str, old_weapon: Option<&str>, new: &str, weapon: Option<&str>) -> bool {
-    !is_weak_name(new) && old.eq_ignore_ascii_case(new)
-        && !is_cause_only_weapon(old_weapon) && !is_cause_only_weapon(weapon)
+    !is_weak_name(old)
+        && !is_weak_name(new)
+        && (old.eq_ignore_ascii_case(new) || names_similar(old, new))
+        && !is_cause_only_weapon(old_weapon)
+        && !is_cause_only_weapon(weapon)
         && old_weapon.zip(weapon).is_none_or(|(a, b)| a == b)
 }
 
@@ -786,14 +795,22 @@ impl MatchTracker {
             let captured_hud_alive = captured.hud_alive;
             // Equal counters alone cannot bridge an OCR gap or a later count change.
             let continuous = self.last_alive_sample.is_some_and(|(_, last)| {
-                let first = captured.alive_since_ms.unwrap_or(captured.last_capture_ms);
-                first.saturating_sub(last) <= HUD_GAP_MS
+                let first = captured
+                    .alive_since_ms
+                    .or((captured.last_capture_ms > 0).then_some(captured.last_capture_ms))
+                    .unwrap_or(self.last_capture_ms);
+                first >= last
+                    && first - last <= HUD_GAP_MS
                     && captured.alive_since_ms == captured.alive_count_since_ms
                     && captured.boundary_alive.is_none()
             });
-            captured.detected_my_nick.clone_from(&self.detected_my_nick);
+            if let Some(ref nick) = self.detected_my_nick {
+                captured.detected_my_nick = Some(nick.clone());
+            }
             let later = captured.proposed_match.take();
-            captured.restore_from_session(&SessionState::from_tracker(self));
+            let mut session = SessionState::from_tracker(self);
+            session.my_nick = self.detected_my_nick.clone();
+            let restored_remaps = captured.restore_from_session_with_remaps(&session);
             captured.proposed_match = later;
             if !had_captured_cut {
                 captured.feed_from_id = self.feed_from_id.map(|cut| cut.min(self_max_id + 1));
@@ -803,16 +820,24 @@ impl MatchTracker {
             captured.knock_timeout_secs = self.knock_timeout_secs;
             captured.use_absolute_ts = self.use_absolute_ts;
             captured.hud_killed = captured.hud_killed.or(self.hud_killed);
+            captured.last_capture_ms = captured.last_capture_ms.max(self.last_capture_ms);
             if continuous && (captured_hud_alive.is_none() || captured_hud_alive == self_hud_alive) {
                 captured.alive_since_ms = self.alive_since_ms;
                 captured.alive_count_since_ms = self.alive_count_since_ms;
                 captured.last_alive_sample = captured.last_alive_sample.or(self.last_alive_sample);
             }
-            captured.explained_death_ids.extend(&self.explained_death_ids);
+            captured.explained_death_ids.extend(
+                self.explained_death_ids
+                    .iter()
+                    .map(|id| restored_remaps.get(id).copied().unwrap_or(*id)),
+            );
             // restore_from_session has already mapped captured rows onto our event IDs.
             // Keep the latest slot, but don't lose an earlier confirmation or a log reset.
             let mut claimed = vec![false; captured.squad_knocks.len()];
             for mut read in self.squad_knocks.drain(..) {
+                if let Some(id) = read.event_id {
+                    read.event_id = Some(restored_remaps.get(&id).copied().unwrap_or(id));
+                }
                 let matched = captured.squad_knocks.iter().take(claimed.len()).enumerate()
                     .filter(|(i, r)| !claimed[*i] && read.same_observation(r))
                     .max_by_key(|(_, r)| (r.slot == read.slot, r.last_ms))
@@ -829,7 +854,11 @@ impl MatchTracker {
                 }
                 // Pending IDs are local to the tracker that observed the row.
                 read.pending_id = None;
-                if had_captured_cut {
+                if had_captured_cut
+                    && read
+                        .event_id
+                        .is_none_or(|id| captured.feed_from_id.is_some_and(|cut| id < cut))
+                {
                     read.hidden = true;
                 }
                 captured.squad_knocks.push(read);
@@ -908,9 +937,12 @@ impl MatchTracker {
     }
 
     pub fn restore_from_session(&mut self, s: &SessionState) {
+        let _ = self.restore_from_session_with_remaps(s);
+    }
+
+    fn restore_from_session_with_remaps(&mut self, s: &SessionState) -> BTreeMap<u64, u64> {
         self.team_colors.extend(&s.team_colors);
-        self.pre_bind_started_unix = self.pre_bind_started_unix.or(s.pre_bind_started_unix);
-        self.restore_and_merge(
+        let remaps = self.restore_and_merge(
             s.match_id.clone(),
             s.archive_key.clone(),
             s.started_at_unix,
@@ -924,6 +956,7 @@ impl MatchTracker {
             &s.events,
             None,
         );
+        self.pre_bind_started_unix = self.pre_bind_started_unix.or(s.pre_bind_started_unix);
         if let Some(proposed) = s.unbound.as_deref().filter(|p| p.match_id.is_some()) {
             let mut candidate = Self::new(self.team_size);
             candidate.knock_timeout_secs = self.knock_timeout_secs;
@@ -932,6 +965,7 @@ impl MatchTracker {
             candidate.restore_from_session(proposed);
             self.proposed_match = Some(Box::new(candidate));
         }
+        remaps
     }
 
     pub fn restore_from_record(&mut self, r: &MatchRecord) {
@@ -949,6 +983,8 @@ impl MatchTracker {
         let on_screen_id = r
             .match_id
             .split_once("_r")
+            .or_else(|| r.match_id.split_once("_d"))
+            .or_else(|| r.match_id.split_once("_v"))
             .map(|(id, _)| id)
             .filter(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
             .map(|s| s.to_ascii_lowercase())
@@ -958,7 +994,7 @@ impl MatchTracker {
         } else {
             None
         };
-        self.restore_and_merge(
+        let _ = self.restore_and_merge(
             Some(on_screen_id),
             archive_key,
             r.started_at_unix,
@@ -990,7 +1026,7 @@ impl MatchTracker {
         restored_roster: &[String],
         restored_events: &[MatchEvent],
         locked_restored: Option<&[bool]>,
-    ) {
+    ) -> BTreeMap<u64, u64> {
         // Capture any live state observed since startup BEFORE replacing with restored history,
         // so events received while waiting for 2 Match ID reads are merged instead of dropped!
         let prev_started = self.started_at_unix;
@@ -1001,7 +1037,10 @@ impl MatchTracker {
         let live_squad = self.detected_squad_slots.clone();
         let live_team_id = self.my_team_id;
 
-        if prev_started.is_some() && prev_started != Some(started_at_unix) {
+        if self.current_match_id.is_none()
+            && prev_started.is_some()
+            && prev_started != Some(started_at_unix)
+        {
             self.pre_bind_started_unix = self.pre_bind_started_unix.or(prev_started);
         }
         self.current_match_id = match_id;
@@ -1010,8 +1049,20 @@ impl MatchTracker {
         self.pending_match_id = None;
         // Merging an archive into a just accepted match must keep later prompts.
         self.started_at_unix = Some(started_at_unix);
-        if let Some(n) = restored_nick {
-            self.set_detected_my_nick(n);
+        if let Some(n) = restored_nick.map(str::trim).filter(|n| normalize_nick_core(n).len() >= 3) {
+            let in_saved_roster = restored_roster.is_empty()
+                || restored_roster.iter().any(|r| names_similar(r, n));
+            if in_saved_roster {
+                let adopt = match self.detected_my_nick.as_deref() {
+                    None => true,
+                    Some(cur) if names_similar(cur, n) => is_better_nick(cur, n),
+                    Some(_) => false,
+                };
+                if adopt {
+                    self.detected_my_nick = Some(n.to_string());
+                    self.pending_my_nick = None;
+                }
+            }
         }
         self.my_team_id = restored_team_id.filter(|&id| !implausible_badge(id, self.team_size))
             .or(live_team_id);
@@ -1039,7 +1090,7 @@ impl MatchTracker {
                 .flatten()
                 .find(|e| names_similar(e, clean))
             {
-                if name_quality(clean) > name_quality(existing) {
+                if is_better_nick(existing, clean) {
                     *existing = clean.to_string();
                 }
             } else {
@@ -1060,7 +1111,7 @@ impl MatchTracker {
                     .flatten()
                     .find(|e| names_similar(e, clean))
                 {
-                    if name_quality(clean) > name_quality(existing) {
+                    if is_better_nick(existing, clean) {
                         *existing = clean.to_string();
                     }
                 } else if merged_slots[idx].is_none() {
@@ -1090,7 +1141,7 @@ impl MatchTracker {
                     .flatten()
                     .find(|e| names_similar(e, clean))
                 {
-                    if name_quality(clean) > name_quality(existing) {
+                    if is_better_nick(existing, clean) {
                         *existing = clean.to_string();
                     }
                 } else if let Some(empty) = merged_slots.iter_mut().find(|s| s.is_none()) {
@@ -1121,14 +1172,16 @@ impl MatchTracker {
             _ => vec![false; restored_events.len()],
         };
         let mut event_ids = BTreeMap::new();
+        let mut restored_id_remaps = BTreeMap::new();
 
         for mut live_ev in live_events {
             let live_id = live_ev.id;
             let is_knock = live_ev.action == "knock";
             let mut merged_into = None;
             let saved = &self.events[..restored_events.len()];
-            let exact = saved.iter().enumerate().find(|(_, existing)| {
-                crate::match_store::event_key(existing) == crate::match_store::event_key(&live_ev)
+            let exact = saved.iter().enumerate().find(|(idx, existing)| {
+                !matched_restored[*idx]
+                    && crate::match_store::event_key(existing) == crate::match_store::event_key(&live_ev)
             });
             for (idx, existing) in exact.into_iter().chain(saved.iter().enumerate().rev()) {
                 if matched_restored[idx] || (existing.action == "knock") != is_knock {
@@ -1171,8 +1224,9 @@ impl MatchTracker {
                     && atk_ok
                     && weap_ok
                     && names_loosely_related(&existing.victim_name, &live_ev.victim_name);
-                if (same_team && (vic_sim || weak_in_window || same_ts_loose))
-                    || (vic_sim
+                if (same_team && ((!weak && vic_sim) || weak_in_window || same_ts_loose))
+                    || (!weak
+                        && vic_sim
                         && atk_ok
                         && weap_ok
                         && normalize_nick_core(&live_ev.victim_name).len() >= 6)
@@ -1191,7 +1245,10 @@ impl MatchTracker {
                 ex.merge_cause(&live_ev, self.team_size);
                 let ex_is_cause = is_cause_only_weapon(ex.weapon_name.as_deref());
                 if previous_cut.is_some_and(|cut| live_ev.id >= cut) {
-                    ex.id = first_live_id + live_ev.id - 1;
+                    let old_restored_id = ex.id;
+                    let new_id = first_live_id + live_ev.id - 1;
+                    ex.id = new_id;
+                    restored_id_remaps.insert(old_restored_id, new_id);
                 }
                 event_ids.insert(live_id, ex.id);
                 if should_upgrade_name(&ex.victim_name, &live_ev.victim_name) {
@@ -1281,11 +1338,12 @@ impl MatchTracker {
             }
         }
         self.recompute_own_team();
+        restored_id_remaps
     }
 
     pub fn set_detected_my_nick(&mut self, nick: &str) -> bool {
         let clean = nick.trim();
-        if clean.len() < 2 {
+        if normalize_nick_core(clean).len() < 3 {
             return false;
         }
         let winning_nick: Option<String> = match &self.detected_my_nick {
@@ -1299,7 +1357,7 @@ impl MatchTracker {
             }
             Some(cur) if names_similar(cur, clean) => {
                 self.pending_my_nick = None;
-                (name_quality(clean) > name_quality(cur)).then(|| clean.to_string())
+                is_better_nick(cur, clean).then(|| clean.to_string())
             }
             Some(_) => {
                 // Dissimilar nickname (e.g. single-frame watermark glitch vs account/stream switch):
@@ -1307,7 +1365,7 @@ impl MatchTracker {
                 let confirmed = if let Some((prev, hits)) = &mut self.pending_my_nick {
                     if names_similar(prev, clean) {
                         *hits += 1;
-                        if name_quality(clean) > name_quality(prev) {
+                        if is_better_nick(prev, clean) {
                             *prev = clean.to_string();
                         }
                         *hits >= 2
@@ -1414,7 +1472,7 @@ impl MatchTracker {
                 .detected_squad_slots
                 .iter()
                 .flatten()
-                .find(|s| names_similar(s, me) && name_quality(s) > name_quality(me))
+                .find(|s| names_similar(s, me) && is_better_nick(me, s))
             {
                 return Some(better.clone());
             }
@@ -1470,7 +1528,7 @@ impl MatchTracker {
     }
 
     fn has_boundary_hint(&self) -> bool {
-        self.boundary_hint.is_some_and(|t| t.elapsed().as_secs() < 60)
+        self.boundary_hint.is_some_and(|t| t.elapsed().as_secs() < 180)
     }
 
     pub fn observed_alive(&self) -> Option<u8> {
@@ -1690,6 +1748,10 @@ impl MatchTracker {
         self.recompute_own_team();
     }
 
+    pub fn match_start_ms(&self) -> Option<u64> {
+        self.start_ms
+    }
+
     pub fn detected_squad_slots(&self) -> &[Option<String>; 4] {
         &self.detected_squad_slots
     }
@@ -1736,7 +1798,7 @@ impl MatchTracker {
                 })
             {
                 if let Some(existing) = &mut self.detected_squad_slots[other_idx] {
-                    if name_quality(clean) > name_quality(existing) {
+                    if is_better_nick(existing, clean) {
                         *existing = clean.to_string();
                         changed = true;
                     }
@@ -1746,7 +1808,7 @@ impl MatchTracker {
             let existing_action = match self.detected_squad_slots[*slot_idx].as_deref() {
                 None => 0u8, // insert into slot_idx
                 Some(existing) if names_similar(existing, clean) || is_weak_name(existing) => {
-                    if name_quality(clean) > name_quality(existing) {
+                    if is_better_nick(existing, clean) {
                         1 // upgrade in place
                     } else {
                         3 // keep existing
@@ -1754,15 +1816,25 @@ impl MatchTracker {
                 }
                 Some(existing) => {
                     let occupied = self.detected_squad_slots.iter().flatten().count();
+                    let protected_existing = self
+                        .detected_my_nick
+                        .as_deref()
+                        .is_some_and(|me| names_similar(me, existing))
+                        || self
+                            .events
+                            .iter()
+                            .any(|e| e.action != "knock" && names_similar(&e.victim_name, existing));
                     if occupied < self.team_size && self.detected_squad_slots.iter().any(|s| s.is_none()) {
                         2 // preserve distinct restored player, place new player in free slot within team_size
-                    } else if !is_good_squad_name(existing) && name_quality(clean) > name_quality(existing) {
-                        1
-                    } else if !is_good_squad_name(clean)
-                        || self.detected_my_nick.as_deref().is_some_and(|me| names_similar(me, existing))
-                        || self.events.iter().any(|e| e.action != "knock" && names_similar(&e.victim_name, existing))
-                    {
+                    } else if protected_existing {
                         3 // A spectator's HUD cannot replace a known dead player or our watermark.
+                    } else if !is_good_squad_name(existing)
+                        && !is_weak_name(clean)
+                        && (is_good_squad_name(clean) || name_quality(clean) > name_quality(existing))
+                    {
+                        1
+                    } else if !is_good_squad_name(clean) {
+                        3
                     } else if previous[*slot_idx].as_deref().is_some_and(|n| names_similar(n, clean)) {
                         1
                     } else {
@@ -1793,9 +1865,18 @@ impl MatchTracker {
 
     pub fn own_roster(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        // Personal identity, live slots, then manual names only for vacant seats.
-        if let Some(me) = self.primary_my_nick() {
-            out.push(me);
+        // Personal live watermark identity, live HUD slots, then manual names only for vacant seats.
+        if let Some(me) = &self.detected_my_nick {
+            let best_me = self
+                .detected_squad_slots
+                .iter()
+                .flatten()
+                .find(|s| names_similar(s, me) && is_better_nick(me, s))
+                .cloned()
+                .unwrap_or_else(|| self.with_confirmed_clan(me).to_owned());
+            if normalize_nick_core(&best_me).len() >= 3 {
+                out.push(best_me);
+            }
         }
         for n in self.detected_squad_slots.iter().flatten().chain(&self.manual_nicknames) {
             if out.len() == self.team_size {
@@ -2061,6 +2142,11 @@ impl MatchTracker {
                         e.confirmed_player_attack = false;
                         recovered_team = true;
                         e.attacker_team = Some(team);
+                        if let Some((_, hits)) = e.attacker_team_votes.iter_mut().find(|(t, _)| *t == team) {
+                            *hits = (*hits).max(3);
+                        } else {
+                            e.attacker_team_votes.push((team, 3));
+                        }
                     }
                     read.confirmed_badges = Some((team, target));
                 }
@@ -2082,7 +2168,12 @@ impl MatchTracker {
 
     // The journal remains historical. Only its visible, canonical events can
     // prove current activity. A badge-only knock has no player identity yet.
-    fn enemy_evidence(&self, teams: &[TeamCard], events: &[MatchEvent]) -> Option<EnemyEvidence> {
+    fn enemy_evidence(
+        &self,
+        teams: &[TeamCard],
+        events: &[MatchEvent],
+        slots: &[EventSlots],
+    ) -> Option<EnemyEvidence> {
         let squad = teams.iter().find(|t| t.is_mine)?;
         let mine = squad.id;
         let own = squad.players.iter()
@@ -2092,14 +2183,29 @@ impl MatchTracker {
             return Some(EnemyEvidence { cap, confirmed_count: None, sightings: None });
         };
         let current = self.alive_count_since_ms.unwrap_or(since);
-        let recent = || events.iter().rev().take_while(move |e| e.at_ms >= since)
-            .filter(move |e| self.visible_in_feed(e.id));
-        let last_death = recent().find(|e| e.action != "knock" && e.victim_team != mine)
-            .map(|e| e.at_ms);
+        let recent_indexed = || {
+            events
+                .iter()
+                .enumerate()
+                .rev()
+                .take_while(move |(_, e)| e.at_ms >= since)
+                .filter(move |(_, e)| self.visible_in_feed(e.id))
+        };
+        let last_any_death = recent_indexed()
+            .find(|(_, e)| e.action != "knock" && e.victim_team != mine)
+            .map(|(_, e)| e.at_ms);
+        let last_credited_death = recent_indexed()
+            .find(|(_, e)| e.action != "knock" && !e.is_wipe_credit && e.victim_team != mine)
+            .map(|(_, e)| e.at_ms);
         // The player slot is stable even if the display dictionary changes a nickname.
         // Keep only the newest sighting per player, plus one unnamed candidate per team.
         let mut sightings = BTreeMap::new();
-        let mut add = |team: u8, event: Option<&MatchEvent>, victim: bool, at_ms: u64, on_us: bool| {
+        let mut add = |team: u8,
+                       event: Option<&MatchEvent>,
+                       resolved_slot: Option<usize>,
+                       victim: bool,
+                       at_ms: u64,
+                       on_us: bool| {
             if team == mine || implausible_badge(team, self.team_size) || at_ms < since {
                 return;
             }
@@ -2108,7 +2214,9 @@ impl MatchTracker {
                 return;
             }
             let name = event.and_then(|e| if victim { Some(e.victim_name.as_str()) } else { e.attacker_name.as_deref() });
-            let slot = card.zip(name).and_then(|(t, n)| t.players.iter().position(|p| p.name == n));
+            let slot = resolved_slot
+                .filter(|&i| card.is_some_and(|t| i < t.players.len()))
+                .or_else(|| card.zip(name).and_then(|(t, n)| t.players.iter().position(|p| p.name == n)));
             if let Some((t, i)) = card.zip(slot) {
                 if t.players[i].status == "dead" {
                     return;
@@ -2119,7 +2227,7 @@ impl MatchTracker {
             // With several opponents left, an explained drop invalidates only
             // the player who died. An anonymous team cannot survive a death
             // on that same team without another sighting.
-            if slot.is_none() && recent().any(|e| {
+            if slot.is_none() && recent_indexed().any(|(_, e)| {
                 e.at_ms >= at_ms && e.action != "knock" && e.victim_team == team
             }) {
                 return;
@@ -2128,11 +2236,21 @@ impl MatchTracker {
                 let attacked_us = (!victim && event.is_some_and(|e| e.victim_team == mine))
                     || (on_us && slot.is_none());
                 let attacker_of_last_death = !victim
-                    && last_death.is_some_and(|d| at_ms == d)
-                    && event.is_some_and(|e| e.action != "knock" && e.victim_team != mine);
+                    && event.is_some_and(|e| e.action != "knock" && e.victim_team != mine)
+                    && last_any_death.is_some_and(|d| {
+                        at_ms == d
+                            || (last_credited_death == Some(at_ms)
+                                && d.saturating_sub(at_ms) <= 2_000
+                                && recent_indexed().any(|(_, w)| {
+                                    w.at_ms == d
+                                        && w.is_wipe_credit
+                                        && (w.attacker_team == Some(team)
+                                            || event.is_some_and(|ev| w.victim_team == ev.victim_team))
+                                }))
+                    });
                 // Equal timestamps cannot establish the order of the two icons.
                 let stale = if attacked_us {
-                    last_death.is_some_and(|death| at_ms <= death)
+                    last_any_death.is_some_and(|death| at_ms <= death)
                 } else if attacker_of_last_death {
                     false
                 } else {
@@ -2147,23 +2265,32 @@ impl MatchTracker {
                 *entry = EnemySighting { team, slot, victim, at_ms };
             }
         };
-        for e in recent().filter(|e| !e.is_wipe_credit) {
+        for (ev_idx, e) in recent_indexed().filter(|(_, e)| !e.is_wipe_credit) {
             let knock = e.action == "knock";
             let on_us = knock && e.victim_team == mine;
             let at = e.at_ms;
+            let ev_slots = slots.get(ev_idx);
             if let Some(team) = e.attacker_team {
                 if e.attacker_name.as_deref().is_some_and(|n| !is_weak_name(n)) {
-                    add(team, Some(e), false, at, on_us);
+                    let atk_slot = ev_slots
+                        .and_then(|s| s.attacker)
+                        .filter(|&(t, _)| t == team)
+                        .map(|(_, i)| i);
+                    add(team, Some(e), atk_slot, false, at, on_us);
                 } else if on_us && self.squad_knocks.iter().any(|r| {
                     // The linked journal identity owns the current victim team.
                     // A provisional badge may have changed since the three votes.
                     r.event_id == Some(e.id) && r.confirmed_badges.is_some_and(|(a, _)| a == team)
                 }) {
-                    add(team, None, false, at, true);
+                    add(team, None, None, false, at, true);
                 }
             }
             if knock && !is_weak_name(&e.victim_name) {
-                add(e.victim_team, Some(e), true, at, false);
+                let vic_slot = ev_slots
+                    .and_then(|s| s.victim)
+                    .filter(|&(t, _)| t == e.victim_team)
+                    .map(|(_, i)| i);
+                add(e.victim_team, Some(e), vic_slot, true, at, false);
             }
         }
         for r in &self.squad_knocks {
@@ -2175,7 +2302,7 @@ impl MatchTracker {
                     .map(|p| self.victim_team(&p.row.victim_name, p.row.victim_team, p.row.attacker_team))
                     .unwrap_or(victim);
                 if target == mine {
-                    add(team, None, false, r.first_ms, true);
+                    add(team, None, None, false, r.first_ms, true);
                 }
             }
         }
@@ -2333,15 +2460,15 @@ impl MatchTracker {
     }
 
     fn upgrade_confirmed_event(&mut self, idx: usize, row: &ParsedRow) -> bool {
+        if !row.independent_read() {
+            // The row is still visible, but its cached fields add no new votes.
+            return false;
+        }
         let ev = &self.events[idx];
         let previous_attacker = ev.attacker_team;
         let cause = is_cause_only_weapon(ev.weapon_name.as_deref());
         let (id, last_seen) = (ev.id, ev.last_seen());
         let verified = self.confirms_player_attack(id, row, last_seen);
-        if !row.independent_read() {
-            // The row is still visible, but its cached fields add no new votes.
-            return false;
-        }
         let recovered = cause && verified;
         if recovered {
             let ev = &mut self.events[idx];
@@ -2471,6 +2598,7 @@ impl MatchTracker {
                 || victim_team_changed
                 || self.my_team_id.is_none()
                 || by_name
+                || self.events[idx].is_own_team
                 || self.events[idx].attacker_team.is_none()
                 || solo_own_conflict
             {
@@ -2528,7 +2656,7 @@ impl MatchTracker {
                 && row.victim_width_px > 0
                 && ev.victim_width_px.abs_diff(row.victim_width_px) <= 6;
 
-            let same_player = same_team && vic_match;
+            let same_player = same_team && !weak_victim && vic_match;
             let same_atk_team =
                 ev.attacker_team.is_some() && ev.attacker_team == row.attacker_team;
             let mut knock_atk_glitch_ok = false;
@@ -2546,74 +2674,92 @@ impl MatchTracker {
                 if !vic_ok || weak_victim || since_last_seen > 5_000 {
                     continue;
                 }
-                let Some((old, new)) = ev.attacker_name.as_deref().zip(row.attacker_name.as_deref()) else {
-                    continue;
-                };
-                if distinct_clean_trailing_digits(old, new) {
-                    continue;
-                }
-                if same_atk_team {
-                    let short_caps_glitch = |s: &str| {
-                        let c = normalize_nick_core(s);
-                        c.len() <= 3 && s.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
-                    };
-                    let noisy_or_tail = |a: &str, b: &str| {
-                        let ca = normalize_nick_core(a);
-                        let cb = normalize_nick_core(b);
-                        let tail_match = ca.len().min(cb.len()) >= 4
-                            && (ca.ends_with(&cb) || cb.ends_with(&ca)
-                                || ca.contains(&cb) || cb.contains(&ca));
-                        tail_match
-                            || (ev.headshot
-                                && row.headshot
-                                && (count_bad_chars(a) > 0 || count_bad_chars(b) > 0))
-                    };
-                    let short_prefix_glitch = |a: &str, b: &str| {
-                        let ca = normalize_nick_core(a);
-                        let cb = normalize_nick_core(b);
-                        (ca.len() == 3 && cb.len() >= 6 && cb.starts_with(&ca[..2]))
-                            || (cb.len() == 3 && ca.len() >= 6 && ca.starts_with(&cb[..2]))
-                    };
-                    let related = (!conflicting_clans(old, new)
-                        && (names_loosely_related(old, new)
-                            || short_caps_glitch(old)
-                            || short_caps_glitch(new)
-                            || (same_player && short_prefix_glitch(old, new))))
-                        || noisy_or_tail(old, new);
-                    let same_vic_noisy = same_player
-                        && since_first <= 7_500
-                        && is_noisy_attacker_glitch(old, new);
-                    let same_atk_box = same_player
-                        && since_first <= 7_500
-                        && normalize_nick_core(&ev.victim_name).len() >= 5
-                        && ev.attacker_width_px > 0
-                        && row.attacker_width_px > 0
-                        && ev.attacker_width_px.abs_diff(row.attacker_width_px) <= 8
-                        && (weapons_or_hs_compat || same_width);
-                    let strict_geom_ok = (weapons_or_hs_compat && same_width && since_last_seen <= 4_000 && related)
-                        || (same_vic_noisy && (same_width || ev.victim_width_px == 0 || row.victim_width_px == 0))
-                        || same_atk_box;
-                    if !strict_geom_ok {
-                        continue;
-                    }
-                    knock_atk_glitch_ok = true;
-                } else {
-                    if !weapons_or_hs_compat
-                        || !same_width
-                        || since_last_seen > 4_000
-                        || ev.attacker_width_px == 0
-                        || row.attacker_width_px == 0
-                        || ev.attacker_width_px.abs_diff(row.attacker_width_px) > 8
+                if ev.attacker_name.is_none() || row.attacker_name.is_none() {
+                    if same_team
+                        && !row.is_cause_only
+                        && same_knock_window(ev.at_ms, ev.last_seen(), now_ms)
+                        && same_knock_target(
+                            &ev.victim_name,
+                            ev.weapon_name.as_deref(),
+                            &row.victim_name,
+                            row.weapon_name.as_deref(),
+                        )
                     {
+                        knock_atk_glitch_ok = true;
+                    } else {
                         continue;
                     }
-                    let same_roster_member = self.own_roster().iter().any(|nick| {
-                        matches_roster_badge(old, nick) && matches_roster_badge(new, nick)
-                    });
-                    if !same_roster_member && !same_named_attacker(Some(old), Some(new)) {
+                } else {
+                    let (old, new) = (
+                        ev.attacker_name.as_deref().unwrap(),
+                        row.attacker_name.as_deref().unwrap(),
+                    );
+                    if distinct_clean_trailing_digits(old, new) {
                         continue;
                     }
-                    knock_atk_glitch_ok = true;
+                    if same_atk_team {
+                        let short_caps_glitch = |s: &str| {
+                            let c = normalize_nick_core(s);
+                            c.len() <= 3 && s.chars().all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit())
+                        };
+                        let noisy_or_tail = |a: &str, b: &str| {
+                            let ca = normalize_nick_core(a);
+                            let cb = normalize_nick_core(b);
+                            let tail_match = ca.len().min(cb.len()) >= 4
+                                && (ca.ends_with(&cb) || cb.ends_with(&ca)
+                                    || ca.contains(&cb) || cb.contains(&ca));
+                            tail_match
+                                || (ev.headshot
+                                    && row.headshot
+                                    && (count_bad_chars(a) > 0 || count_bad_chars(b) > 0))
+                        };
+                        let short_prefix_glitch = |a: &str, b: &str| {
+                            let ca = normalize_nick_core(a);
+                            let cb = normalize_nick_core(b);
+                            (ca.len() == 3 && cb.len() >= 6 && cb.starts_with(&ca[..2]))
+                                || (cb.len() == 3 && ca.len() >= 6 && ca.starts_with(&cb[..2]))
+                        };
+                        let related = (!conflicting_clans(old, new)
+                            && (names_loosely_related(old, new)
+                                || short_caps_glitch(old)
+                                || short_caps_glitch(new)
+                                || (same_player && short_prefix_glitch(old, new))))
+                            || noisy_or_tail(old, new);
+                        let same_vic_noisy = same_player
+                            && since_first <= 7_500
+                            && is_noisy_attacker_glitch(old, new);
+                        let same_atk_box = same_player
+                            && since_first <= 7_500
+                            && normalize_nick_core(&ev.victim_name).len() >= 5
+                            && ev.attacker_width_px > 0
+                            && row.attacker_width_px > 0
+                            && ev.attacker_width_px.abs_diff(row.attacker_width_px) <= 8
+                            && (weapons_or_hs_compat || same_width);
+                        let strict_geom_ok = (weapons_or_hs_compat && same_width && since_last_seen <= 4_000 && related)
+                            || (same_vic_noisy && (same_width || ev.victim_width_px == 0 || row.victim_width_px == 0))
+                            || same_atk_box;
+                        if !strict_geom_ok {
+                            continue;
+                        }
+                        knock_atk_glitch_ok = true;
+                    } else {
+                        if !weapons_or_hs_compat
+                            || !same_width
+                            || since_last_seen > 4_000
+                            || ev.attacker_width_px == 0
+                            || row.attacker_width_px == 0
+                            || ev.attacker_width_px.abs_diff(row.attacker_width_px) > 8
+                        {
+                            continue;
+                        }
+                        let same_roster_member = self.own_roster().iter().any(|nick| {
+                            matches_roster_badge(old, nick) && matches_roster_badge(new, nick)
+                        });
+                        if !same_roster_member && !same_named_attacker(Some(old), Some(new)) {
+                            continue;
+                        }
+                        knock_atk_glitch_ok = true;
+                    }
                 }
             }
             let same_atk_name = same_named_attacker(ev.attacker_name.as_deref(), row.attacker_name.as_deref());
@@ -2622,7 +2768,8 @@ impl MatchTracker {
                 .zip(extract_clan_tag(&row.victim_name))
                 .is_some_and(|(a, b)| a == b);
             let min_cross_len = if same_vic_clan { 4 } else { 5 };
-            let strong_name_match = vic_match
+            let strong_name_match = !weak_victim
+                && vic_match
                 && ((attacker_ok
                     && (same_team
                         || weapons_compat
@@ -2681,6 +2828,7 @@ impl MatchTracker {
         // 2. Multi-frame stability gate: 2 frames for clean rows, 4 frames for degraded/placeholder rows
         // so transient fade-in / missing-weapon / missing-attacker frames upgrade in pending first!
         let mut matched_idx = None;
+        let mut switched_to_cause = false;
         for (i, p) in self.pending.iter_mut().enumerate() {
             if claimed_pending.iter().any(|&(_, id)| id == p.id) {
                 continue;
@@ -2726,10 +2874,18 @@ impl MatchTracker {
                                 || is_noisy_attacker_glitch(a, b)
                         }));
             let p_same_atk_name = same_named_attacker(p.row.attacker_name.as_deref(), row.attacker_name.as_deref());
-            let recovered_attacker = is_knock && same_team && !weak_victim
-                && p.row.attacker_name.is_none() && !p.row.is_cause_only
-                && same_knock_target(&p.row.victim_name, p.row.weapon_name.as_deref(),
-                    &row.victim_name, row.weapon_name.as_deref());
+            let recovered_attacker = is_knock
+                && same_team
+                && !weak_victim
+                && (p.row.attacker_name.is_none() || row.attacker_name.is_none())
+                && !p.row.is_cause_only
+                && !row.is_cause_only
+                && same_knock_target(
+                    &p.row.victim_name,
+                    p.row.weapon_name.as_deref(),
+                    &row.victim_name,
+                    row.weapon_name.as_deref(),
+                );
             if is_knock && !((atk_teams_compat && atk_names_compat) || same_team_atk_glitch
                 || recovered_attacker
                 || (p_same_atk_name && same_team && vic_sim && !weak_victim && weapons_compat)) {
@@ -2770,8 +2926,10 @@ impl MatchTracker {
                 && p.row.attacker_name.is_none() && p.row.weapon_name.is_none()
                 && row.attacker_name.is_some() && row.weapon_name.is_some()
                 && distinct_clean_trailing_digits(&p.row.victim_name, &row.victim_name);
-            if recovered_number || (same_team && (vic_sim || weak_compat || geom_compat))
-                || (vic_sim
+            if recovered_number
+                || (same_team && ((!weak_victim && vic_sim) || weak_compat || geom_compat))
+                || (!weak_victim
+                    && vic_sim
                     && ((atk_teams_compat
                         && atk_names_compat
                         && weapons_compat
@@ -2785,18 +2943,38 @@ impl MatchTracker {
                     return false;
                 }
                 // A single player read followed by a zone cannot prove a kill.
-                // Start a fresh cause vote and drop all unconfirmed player fields.
+                // Start a fresh cause vote and drop unconfirmed player fields, while remembering
+                // the prior clean player read in `last_attack` for 1 frame so a stray Zone glitch
+                // between two matching PvP reads (`PvP -> Zone -> PvP`) cannot steal the kill.
                 if row.is_cause_only && !p.row.is_cause_only {
+                    switched_to_cause = true;
                     p.hits = 0;
                     p.row = row.clone();
                     p.weapon_hits = 0;
-                    p.last_attack = None;
                     p.attacker_votes.clear();
                     p.attacker_team_votes.clear();
+                } else if p.row.is_cause_only
+                    && !row.is_cause_only
+                    && p.last_attack
+                        .as_ref()
+                        .is_some_and(|old| row.confirms_attack(old, self.team_size))
+                {
+                    p.row = row.clone();
+                    p.weapon_hits = 1;
+                    p.attacker_votes.clear();
+                    p.attacker_team_votes.clear();
+                    if let Some(ref atk) = row.attacker_name {
+                        if !atk.is_empty() && !atk.starts_with("Player#") {
+                            record_vote(&mut p.attacker_votes, atk);
+                        }
+                    }
+                    if let Some(team) = row.attacker_team {
+                        p.attacker_team_votes.push((team, 1));
+                    }
                 }
                 p.hits += 1;
                 p.seen_with_death |= seen_with_death;
-                if !row.clean_player_attack() {
+                if !row.clean_player_attack() && !switched_to_cause {
                     p.last_attack = None;
                 }
                 p.last_seen_ms = now_ms;
@@ -2895,7 +3073,11 @@ impl MatchTracker {
             if self.pending[idx].hits >= required_hits {
                 Some(self.pending.remove(idx))
             } else {
-                self.pending[idx].last_attack = row.clean_player_attack().then(|| row.clone());
+                if row.clean_player_attack() {
+                    self.pending[idx].last_attack = Some(row.clone());
+                } else if !switched_to_cause {
+                    self.pending[idx].last_attack = None;
+                }
                 None
             }
         } else {
@@ -2938,7 +3120,7 @@ impl MatchTracker {
             None
         };
 
-        let Some(confirmed) = ready else {
+        let Some(mut confirmed) = ready else {
             return false;
         };
 
@@ -2980,7 +3162,18 @@ impl MatchTracker {
                     if let Some(team) = read.attacker(target, self.team_size, r.attacker_team,
                         &confirmed.attacker_team_votes, r.attacker_name.as_deref().is_some_and(|n| !is_weak_name(n))) {
                         ev_ms = ev_ms.min(read.first_ms);
-                        r.attacker_team = Some(team);
+                        if r.attacker_team != Some(team) {
+                            r.attacker_team = Some(team);
+                            if let Some((_, hits)) = confirmed
+                                .attacker_team_votes
+                                .iter_mut()
+                                .find(|(t, _)| *t == team)
+                            {
+                                *hits = (*hits).max(3);
+                            } else {
+                                confirmed.attacker_team_votes.push((team, 3));
+                            }
+                        }
                     }
                 }
             }
@@ -3122,7 +3315,7 @@ impl MatchTracker {
             if is_knock && !(atk_ok || same_team_atk_glitch) {
                 return true;
             }
-            let same_ghost = vic_sim
+            let same_ghost = (!weak && vic_sim)
                 || (weak && atk_ok)
                 || (same_w && atk_ok && weap_ok && names_loosely_related(&p.row.victim_name, &ev_vic_name));
             if same_ghost {
@@ -3235,14 +3428,65 @@ impl MatchTracker {
         let roster = self.own_roster();
         if !roster.is_empty() {
             let team = self.my_team_id.unwrap_or(0);
+            // Collect exact plausible non-own-team sightings first so an implausible-badge
+            // misread of a similarly named rival (e.g. `#87 SilverFalconY` when `#17 SilverFalconY`
+            // was observed) is never collapsed onto our own squadmate (`#37 SilverFalconX`).
+            let mut rival_plausible: Vec<(usize, u8, String)> = Vec::new();
+            if let Some(my_id) = self.my_team_id {
+                for (i, e) in observations.iter().enumerate() {
+                    if e.victim_team != my_id
+                        && !implausible_badge(e.victim_team, self.team_size)
+                        && !is_weak_name(&e.victim_name)
+                    {
+                        rival_plausible.push((i, e.victim_team, e.victim_name.clone()));
+                    }
+                    if let (Some(at), Some(an)) = (e.attacker_team, e.attacker_name.as_deref()) {
+                        if at != my_id
+                            && !implausible_badge(at, self.team_size)
+                            && !is_weak_name(an)
+                        {
+                            rival_plausible.push((i, at, an.to_string()));
+                        }
+                    }
+                }
+            }
+            let is_exact_rival = |row: usize, name: &str| -> bool {
+                let bare = strip_clan_prefix(name);
+                !bare.is_empty()
+                    && rival_plausible.iter().any(|(src, _, known)| {
+                        *src != row && strip_clan_prefix(known).eq_ignore_ascii_case(bare)
+                    })
+            };
+
             // The whole roster votes for one badge. Correct individual observations
             // even before each teammate has been seen twice under that badge.
             // Process both sides per event in one pass so a misread-badge self-kill/teamkill
             // is never split into a cross-team kill.
-            for e in &mut observations {
-                let atk_nick = e.attacker_name.as_deref()
-                    .and_then(|name| self.roster_match(&roster, name, e.attacker_team.unwrap_or(0)));
-                let vic_nick = self.roster_match(&roster, &e.victim_name, e.victim_team);
+            for (i, e) in observations.iter_mut().enumerate() {
+                let atk_badge = e.attacker_team.unwrap_or(0);
+                let atk_outlier = e.attacker_team.is_some_and(|t| implausible_badge(t, self.team_size));
+                let vic_outlier = implausible_badge(e.victim_team, self.team_size);
+                let atk_exact = e
+                    .attacker_name
+                    .as_deref()
+                    .and_then(|name| exact_roster_match(&roster, name));
+                let vic_exact = exact_roster_match(&roster, &e.victim_name);
+
+                let mut atk_nick = e.attacker_name.as_deref().and_then(|name| {
+                    if atk_outlier && atk_exact.is_none() && is_exact_rival(i, name) {
+                        None
+                    } else {
+                        self.roster_match(&roster, name, atk_badge)
+                    }
+                });
+                let mut vic_nick = if vic_outlier
+                    && vic_exact.is_none()
+                    && is_exact_rival(i, &e.victim_name)
+                {
+                    None
+                } else {
+                    self.roster_match(&roster, &e.victim_name, e.victim_team)
+                };
                 let same_orig_team = e.attacker_team == Some(e.victim_team);
                 let both_plausible_same_member = e
                     .attacker_team
@@ -3256,6 +3500,29 @@ impl MatchTracker {
                     && both_plausible_same_member
                 {
                     continue;
+                }
+                // If both sides matched the SAME roster member across different badges and their
+                // raw bare names differ (e.g. rival `#87 SilverFalconY` vs our `#37 SilverFalconX`),
+                // do not turn a cross-team kill into a self-kill: keep the exact/plausible own side
+                // and let the implausible fuzzy side resolve against plausible rivals below.
+                if !same_orig_team
+                    && atk_nick.is_some()
+                    && atk_nick == vic_nick
+                    && e.attacker_name.as_deref().is_some_and(|an| {
+                        !strip_clan_prefix(an).eq_ignore_ascii_case(strip_clan_prefix(&e.victim_name))
+                    })
+                {
+                    let vic_stronger = (vic_exact.is_some() && atk_exact.is_none())
+                        || (!vic_outlier && atk_outlier);
+                    let atk_stronger = (atk_exact.is_some() && vic_exact.is_none())
+                        || (!atk_outlier && vic_outlier);
+                    if vic_stronger && !atk_stronger {
+                        atk_nick = None;
+                    } else if atk_stronger && !vic_stronger {
+                        vic_nick = None;
+                    } else {
+                        continue;
+                    }
                 }
                 if (same_orig_team || (atk_nick.is_some() && vic_nick.is_some()))
                     && (atk_nick.is_some() || vic_nick.is_some())
@@ -3289,38 +3556,45 @@ impl MatchTracker {
                 }
             }
         }
-        // In Squad mode (<=100 players, teams of 4 -> plausible UI teams 1..=35), snap impossible
-        // badge misreads (>35, e.g. #60, #76, #99) back to a player's already-observed plausible team.
-        if self.team_size == 4
-            && observations
-                .iter()
-                .any(|e| e.victim_team > 35 || e.attacker_team.is_some_and(|t| t > 35))
+        // In Duo/Squad modes, snap impossible badge misreads (>60 in Duo, >35 in Squad)
+        // back to a player's already-observed plausible team.
+        let team_size = self.team_size;
+        if team_size > 1
+            && observations.iter().any(|e| {
+                implausible_badge(e.victim_team, team_size)
+                    || e.attacker_team
+                        .is_some_and(|t| implausible_badge(t, team_size))
+            })
         {
-            let mut plausible_players: Vec<(u8, String)> = Vec::new();
-            let mut push_plausible = |tid: u8, name: &str| {
-                if (1..=35).contains(&tid)
+            let mut plausible_players = Vec::new();
+            let mut push_plausible = |source: usize, tid: u8, name: &str| {
+                if !implausible_badge(tid, team_size)
                     && !is_weak_name(name)
                     && normalize_nick_core(name).len() >= 5
-                    && !plausible_players
-                        .iter()
-                        .any(|(t, n)| *t == tid && n.eq_ignore_ascii_case(name))
                 {
-                    plausible_players.push((tid, name.to_string()));
+                    plausible_players.push((source, tid, name.to_string()));
                 }
             };
-            for e in &observations {
-                push_plausible(e.victim_team, &e.victim_name);
+            for (i, e) in observations.iter().enumerate() {
+                push_plausible(i, e.victim_team, &e.victim_name);
                 if let (Some(at), Some(an)) = (e.attacker_team, e.attacker_name.as_deref()) {
-                    push_plausible(at, an);
+                    push_plausible(i, at, an);
                 }
             }
-            let lookup_plausible = |name: &str| -> Option<u8> {
+            let lookup_plausible = |row: usize, name: &str, opponent: Option<u8>| -> Option<u8> {
                 if is_weak_name(name) || normalize_nick_core(name).len() < 5 {
                     return None;
                 }
                 let mut found: Option<u8> = None;
-                for (tid, known) in &plausible_players {
-                    if !conflicting_clans(name, known) && names_similar(name, known) {
+                for (source, tid, known) in &plausible_players {
+                    // The other side of this row cannot corroborate a badge. A fuzzy
+                    // match to a rival seen elsewhere must not turn a kill into team damage.
+                    if *source == row || (Some(*tid) == opponent
+                        && !strip_clan_prefix(known).eq_ignore_ascii_case(strip_clan_prefix(name)))
+                    {
+                        continue;
+                    }
+                    if names_similar(name, known) {
                         match found {
                             None => found = Some(*tid),
                             Some(prev) if prev == *tid => {}
@@ -3330,15 +3604,15 @@ impl MatchTracker {
                 }
                 found
             };
-            for e in &mut observations {
-                if e.victim_team > 35 {
-                    if let Some(real_t) = lookup_plausible(&e.victim_name) {
+            for (i, e) in observations.iter_mut().enumerate() {
+                if implausible_badge(e.victim_team, team_size) {
+                    if let Some(real_t) = lookup_plausible(i, &e.victim_name, e.attacker_team) {
                         e.victim_team = real_t;
                     }
                 }
                 if let (Some(at), Some(an)) = (e.attacker_team, e.attacker_name.as_deref()) {
-                    if at > 35 {
-                        if let Some(real_t) = lookup_plausible(an) {
+                    if implausible_badge(at, team_size) {
+                        if let Some(real_t) = lookup_plausible(i, an, Some(e.victim_team)) {
                             e.attacker_team = Some(real_t);
                         }
                     }
@@ -3354,6 +3628,17 @@ impl MatchTracker {
         upgrade_placeholders: bool,
         now_ms: Option<u64>,
     ) -> (Vec<TeamCard>, Vec<MatchEvent>) {
+        let (cards, events, _) =
+            self.canonical_cards_with_slots(observations, upgrade_placeholders, now_ms);
+        (cards, events)
+    }
+
+    fn canonical_cards_with_slots(
+        &self,
+        observations: Vec<MatchEvent>,
+        upgrade_placeholders: bool,
+        now_ms: Option<u64>,
+    ) -> (Vec<TeamCard>, Vec<MatchEvent>, Vec<EventSlots>) {
         let (cards, slot_map) = self.resolve_teams_core(observations.iter(), now_ms, false);
         let mut team_idx_map: BTreeMap<u8, usize> = BTreeMap::new();
         for (i, c) in cards.iter().enumerate() {
@@ -3365,7 +3650,7 @@ impl MatchTracker {
         };
 
         let mut out_events = Vec::with_capacity(self.events.len());
-        for (mut copy, slot) in observations.into_iter().zip(slot_map) {
+        for (mut copy, slot) in observations.into_iter().zip(&slot_map) {
             slot.apply_action(&mut copy);
             if copy.action == "knock" {
                 if slot.attacker.is_none() && copy.attacker_name.as_deref().is_some_and(is_weak_name) {
@@ -3391,7 +3676,7 @@ impl MatchTracker {
             }
             out_events.push(copy);
         }
-        (cards, out_events)
+        (cards, out_events, slot_map)
     }
 
     fn resolve_teams_core<'a>(
@@ -3917,12 +4202,25 @@ impl MatchTracker {
                     return idx;
                 }
 
-                // Reject ultra-short or garbled OCR fragments if team already has a canonical slot
-                // (preserving clean 3-char player nicknames like "[CLN] Fox")
+                // Reject ultra-short or garbled OCR fragments on attackers if a status-compatible
+                // canonical slot exists (never blindly assign to slot 0 or kill an unrelated canonical
+                // teammate when open seats remain).
                 let is_garbled_fragment =
                     raw_core.len() <= 2 || count_bad_chars(raw_name) > 0 || is_clan_tag_only(raw_name);
-                if raw_core.len() <= 3 && is_garbled_fragment && t.players.iter().any(|p| p.canonical) {
-                    return 0;
+                if raw_core.len() <= 3
+                    && is_garbled_fragment
+                    && matches!(role, SlotLookup::Attacker { .. })
+                    && t.players.iter().any(|p| p.canonical)
+                {
+                    if let Some((best_idx, _)) = t
+                        .players
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.canonical && status_compat_score(p, ev_at_ms, role) >= 0)
+                        .max_by_key(|(_, p)| slot_match_score(p, raw_name, width_px, ev_at_ms, role))
+                    {
+                        return best_idx;
+                    }
                 }
             }
 
@@ -3960,6 +4258,25 @@ impl MatchTracker {
         let mut slot_map: Vec<EventSlots> = Vec::new();
 
         for ev in events {
+            // A stale knock can no longer explain a finish. With auto-clear disabled,
+            // keep its last observation for the card until that player's next action.
+            for team in teams.values_mut() {
+                if self.knock_timeout_secs != 0 {
+                    team.unnamed_knocks
+                        .retain(|&k_ms| ev.at_ms.saturating_sub(k_ms) < 120_000);
+                }
+                for p in &mut team.players {
+                    if p.status == "knocked"
+                        && p.knocked_at_ms
+                            .is_some_and(|k_ms| ev.at_ms.saturating_sub(k_ms) >= 120_000)
+                    {
+                        p.status = "alive".to_string();
+                        if self.knock_timeout_secs != 0 {
+                            p.knocked_at_ms = None;
+                        }
+                    }
+                }
+            }
             // Reset Log resets scoring and visibility, not player lifetimes.
             let score = !feed_stats || self.visible_in_feed(ev.id);
             let mut atk_slot = None;
@@ -3994,6 +4311,11 @@ impl MatchTracker {
                     );
                     atk_slot = Some((atk_team, pidx));
                     let p = &mut t.players[pidx];
+                    let is_self_event = is_teamkill
+                        && (names_similar(&p.name, &ev.victim_name)
+                            || p.votes
+                                .iter()
+                                .any(|(v, _)| names_similar(v, &ev.victim_name)));
 
                     // CRITICAL EDGE CASE: A wipe-finish credit without weapon (X only) or a posthumous
                     // grenade/trade kill within 45s of death must NOT falsely mark a dead player as recalled!
@@ -4005,7 +4327,7 @@ impl MatchTracker {
                                 p.status = "recalled".to_string();
                                 p.dead_at_ms = None;
                             }
-                        } else if p.status == "knocked" {
+                        } else if p.knocked_at_ms.is_some() && !is_self_event {
                             p.status = "alive".to_string();
                             p.knocked_at_ms = None;
                         }
@@ -4099,7 +4421,7 @@ impl MatchTracker {
                     }
                 }
             } else {
-                if vt.players[vidx].status != "knocked" {
+                if vt.players[vidx].knocked_at_ms.is_none() {
                     vt.unnamed_knocks.pop();
                 }
                 vt.players[vidx].status = "dead".to_string();
@@ -4117,7 +4439,7 @@ impl MatchTracker {
             let mut total_kills = 0u32;
 
             for p in &t.players {
-                let (card_status, knocked_secs) = if p.status == "knocked" {
+                let (card_status, knocked_secs) = if p.knocked_at_ms.is_some() {
                     match (now_ms, p.knocked_at_ms, self.knock_timeout_secs) {
                         (Some(now), Some(k_ms), timeout) if timeout > 0 => {
                             let elapsed = now.saturating_sub(k_ms) / 1000;
@@ -4175,7 +4497,7 @@ impl MatchTracker {
 
             cards.push(TeamCard {
                 id: t.id,
-                is_mine: (t.id == 0) || (self.my_team_id == Some(t.id)),
+                is_mine: t.id == self.my_team_id.unwrap_or(0),
                 players: players_out,
                 dead_count,
                 knocked_count,
@@ -4229,7 +4551,8 @@ impl MatchTracker {
         } else {
             (None, None)
         };
-        let (teams, events) = self.canonical_cards(observations, true, Some(now_ms));
+        let (teams, events, slot_map) =
+            self.canonical_cards_with_slots(observations, true, Some(now_ms));
         UiSnapshot {
             team_colors: self.team_colors.clone(),
             feed_event_ids,
@@ -4250,7 +4573,7 @@ impl MatchTracker {
             },
             hud_alive: self.hud_alive,
             hud_killed: self.hud_killed,
-            enemy_evidence: self.enemy_evidence(&teams, &events),
+            enemy_evidence: self.enemy_evidence(&teams, &events, &slot_map),
             own_roster: self.own_roster(),
             monitor_paused,
             video: video_state,
@@ -4370,7 +4693,15 @@ pub(crate) fn is_weak_name(s: &str) -> bool {
     if !has_clan && core.len() == 3 && s.chars().all(|c| c.is_ascii_uppercase()) {
         return true;
     }
-    if !has_clan && core.len() <= 4 && core.chars().all(|c| c.is_ascii_digit()) {
+    let raw_alnum: String = strip_clan_prefix(s)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if !has_clan
+        && !raw_alnum.is_empty()
+        && raw_alnum.len() <= 4
+        && raw_alnum.bytes().all(|b| b.is_ascii_digit())
+    {
         return true;
     }
     if !has_clan && core.len() <= 3 && s.starts_with(['-', '_']) {
@@ -4468,15 +4799,16 @@ fn vote_attacker_team(
     let Some(id) = row.attacker_team else { return current };
     // Keep an anonymous badge as the tie-breaker when the attacker's
     // name first appears. Two matching named frames can then correct it.
-    if current.is_some_and(|old| old != id) && name.is_some()
+    if current.is_some_and(|old| old != id) && name.is_some_and(|n| !is_weak_name(n))
         && !same_named_attacker(name, row.attacker_name.as_deref())
     {
         return current;
     }
     seed_attacker_votes(votes, current, team_size);
-    if name.is_none()
+    if name.is_none_or(is_weak_name)
         && row.attacker_name.as_deref().is_some_and(|s| !is_weak_name(s))
     {
+        votes.retain(|&(t, _)| Some(t) == current);
         for (_, hits) in votes.iter_mut() { *hits = 1; }
     }
     if let Some((_, n)) = votes.iter_mut().find(|(t, _)| *t == id) {
@@ -4661,7 +4993,10 @@ pub(crate) fn distinct_clean_trailing_digits(a: &str, b: &str) -> bool {
     let same_prefix = !pa.is_empty()
         && !pb.is_empty()
         && (pa.eq_ignore_ascii_case(pb) || normalize_nick_core(pa) == normalize_nick_core(pb));
-    same_prefix && sa[pa.len()..] != sb[pb.len()..] && count_bad_chars(pa) == 0
+    same_prefix
+        && sa[pa.len()..] != sb[pb.len()..]
+        && count_bad_chars(pa) == 0
+        && count_bad_chars(pb) == 0
 }
 
 fn conflicting_clans(a: &str, b: &str) -> bool {
@@ -4832,6 +5167,9 @@ fn matches_roster_badge(name: &str, nick: &str) -> bool {
 
 /// Compare nickname cores with OCR tolerance, respecting two legible clan tags.
 pub fn names_similar(a: &str, b: &str) -> bool {
+    if a.starts_with("Player#") || b.starts_with("Player#") {
+        return false;
+    }
     if distinct_clean_trailing_digits(a, b) || conflicting_clans(a, b) {
         return false;
     }
@@ -5059,16 +5397,44 @@ fn ocr_chars_compat(a: u8, b: u8) -> bool {
 pub(crate) fn ocr_weighted_distance(a: &str, b: &str) -> usize {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
-    let mut prev = vec![0usize; bb.len() + 1];
-    for j in 1..=bb.len() {
+    let m = bb.len();
+    if m < 64 {
+        let mut prev = [0usize; 64];
+        let mut curr = [0usize; 64];
+        for j in 1..=m {
+            let ins_cost = if j >= 2 && bb[j - 1] == bb[j - 2] { 1 } else { 2 };
+            prev[j] = prev[j - 1] + ins_cost;
+        }
+        for i in 1..=ab.len() {
+            let del_cost = if i >= 2 && ab[i - 1] == ab[i - 2] { 1 } else { 2 };
+            curr[0] = prev[0] + del_cost;
+            for j in 1..=m {
+                let ins_cost = if j >= 2 && bb[j - 1] == bb[j - 2] { 1 } else { 2 };
+                let sub_cost = if ab[i - 1] == bb[j - 1] {
+                    0
+                } else if ocr_chars_compat(ab[i - 1], bb[j - 1]) {
+                    1
+                } else {
+                    2
+                };
+                curr[j] = (prev[j] + del_cost)
+                    .min(curr[j - 1] + ins_cost)
+                    .min(prev[j - 1] + sub_cost);
+            }
+            std::mem::swap(&mut prev, &mut curr);
+        }
+        return prev[m];
+    }
+    let mut prev = vec![0usize; m + 1];
+    for j in 1..=m {
         let ins_cost = if j >= 2 && bb[j - 1] == bb[j - 2] { 1 } else { 2 };
         prev[j] = prev[j - 1] + ins_cost;
     }
-    let mut curr = vec![0usize; bb.len() + 1];
+    let mut curr = vec![0usize; m + 1];
     for i in 1..=ab.len() {
         let del_cost = if i >= 2 && ab[i - 1] == ab[i - 2] { 1 } else { 2 };
         curr[0] = prev[0] + del_cost;
-        for j in 1..=bb.len() {
+        for j in 1..=m {
             let ins_cost = if j >= 2 && bb[j - 1] == bb[j - 2] { 1 } else { 2 };
             let sub_cost = if ab[i - 1] == bb[j - 1] {
                 0
@@ -5083,11 +5449,11 @@ pub(crate) fn ocr_weighted_distance(a: &str, b: &str) -> usize {
         }
         std::mem::swap(&mut prev, &mut curr);
     }
-    prev[bb.len()]
+    prev[m]
 }
 
 fn is_good_squad_name(s: &str) -> bool {
-    if is_clan_tag_only(s) || count_bad_chars(s) > 0 {
+    if is_weak_name(s) || count_bad_chars(s) > 0 {
         return false;
     }
     let core = normalize_nick_core(s);
@@ -5112,6 +5478,11 @@ pub(crate) fn name_quality(s: &str) -> usize {
     let has_clean_clan = s.starts_with('[') && s.contains("] ");
     let bad = count_bad_chars(s);
     (alnum * 2 + if has_clean_clan { 6 } else { 0 }).saturating_sub(bad * 3)
+}
+
+fn is_better_nick(old: &str, new: &str) -> bool {
+    (!is_weak_name(new) || is_weak_name(old))
+        && ((is_weak_name(old) && !is_weak_name(new)) || name_quality(new) > name_quality(old))
 }
 
 fn record_vote(votes: &mut Vec<(String, u32)>, name: &str) {
@@ -5368,11 +5739,15 @@ pub(crate) fn is_cause_only_weapon(name: Option<&str>) -> bool {
 fn can_replace_weapon(
     weapon: Option<&str>, attacker: Option<&str>, score: f32, hits: u32, clean: bool, row: &ParsedRow,
 ) -> bool {
+    let margin = if hits >= 3 { 0.12 } else { 0.05 };
     // A score advantage alone cannot turn a player kill into an environmental death, or vice versa.
     if row.is_cause_only {
-        return attacker.is_none() || (row.weapon_score >= 0.75 && is_phantom_cause_attacker(attacker));
+        if is_cause_only_weapon(weapon) {
+            return row.weapon_score >= score + margin;
+        }
+        return (weapon.is_none() && attacker.is_none())
+            || (row.weapon_score >= 0.75 && is_phantom_cause_attacker(attacker));
     }
-    let margin = if hits >= 3 { 0.12 } else { 0.05 };
     weapon.is_none() || (!is_cause_only_weapon(weapon)
         && (!is_degraded_row(row) || !clean) && row.weapon_score >= score + margin)
 }
@@ -5441,8 +5816,8 @@ mod tests {
     }
 
     fn sightings(t: &MatchTracker) -> Vec<EnemySighting> {
-        let (cards, events) = t.build_teams_and_canonical_events(true);
-        t.enemy_evidence(&cards, &events).and_then(|e| e.sightings).unwrap_or_default()
+        let (cards, events, slots) = t.canonical_cards_with_slots(t.events_for_cards(), true, None);
+        t.enemy_evidence(&cards, &events, &slots).and_then(|e| e.sightings).unwrap_or_default()
     }
 
     fn attackers(t: &MatchTracker) -> Vec<u8> {
@@ -5468,10 +5843,10 @@ mod tests {
         for at in [3750, 4000] { t.ingest_frame(std::slice::from_ref(&death), at); }
         assert_eq!(t.my_team_id, Some(37));
         assert_eq!(t.events[1].action, "finish");
-        let (cards, events) = t.build_teams_and_canonical_events(true);
+        let (cards, events, slots) = t.canonical_cards_with_slots(t.events_for_cards(), true, None);
         assert!(events.iter().all(|e| e.victim_team == 37));
         assert_eq!(cards.iter().find(|c| c.is_mine).unwrap().dead_count, 1);
-        assert_eq!(t.enemy_evidence(&cards, &events).unwrap().cap, 2);
+        assert_eq!(t.enemy_evidence(&cards, &events, &slots).unwrap().cap, 2);
         // A later misread of the same target under #87 must not add another knock.
         assert!(t.impossible_knock(&hit, 5000, false));
     }
@@ -7881,6 +8256,26 @@ mod tests {
     }
 
     #[test]
+    fn outlier_badge_requires_evidence_outside_the_kill_row() {
+        let mut t = MatchTracker::new(2);
+        let kill = row(Some(87), Some("PilotSixPro"), 37, "PilotSix", StatusKind::Kill, Some("M416"));
+        for at in [10_000, 10_250, 10_500, 10_750] {
+            t.ingest_frame(std::slice::from_ref(&kill), at);
+        }
+        let (cards, events) = t.build_teams_and_canonical_events(true);
+        assert_ne!(events[0].attacker_team, Some(37));
+        assert_eq!(cards.iter().map(|t| t.total_kills).sum::<u32>(), 1);
+
+        let next = row(Some(17), Some("PilotSixPro"), 8, "GreenOwl", StatusKind::Kill, Some("AKM"));
+        for at in [20_000, 20_250] {
+            t.ingest_frame(std::slice::from_ref(&next), at);
+        }
+        let (cards, events) = t.build_teams_and_canonical_events(true);
+        assert_eq!(events[0].attacker_team, Some(17));
+        assert_eq!(cards.iter().find(|t| t.id == 17).unwrap().total_kills, 2);
+    }
+
+    #[test]
     fn knock_timeout_expires_card_status_and_tracks_live_timer() {
         let mut t = MatchTracker::new(2);
         t.set_knock_timeout_secs(90);
@@ -7907,11 +8302,22 @@ mod tests {
         // Timeout 0 disables auto-clear (stays knocked indefinitely without timer)
         t.set_knock_timeout_secs(0);
         assert!(!t.has_active_knocks(500_000));
+        let other = row(Some(14), Some("GreenOwl"), 21, "FalconRed", StatusKind::Kill, Some("M416"));
+        for at in [139_000, 139_250] {
+            t.ingest_frame(std::slice::from_ref(&other), at);
+        }
         let inf = t.build_teams(500_000);
         let t18_inf = inf.iter().find(|c| c.id == 18).unwrap();
         assert_eq!(t18_inf.knocked_count, 1);
         assert_eq!(t18_inf.players[0].status, "knocked");
         assert_eq!(t18_inf.players[0].knocked_secs, None);
+
+        let death = row(Some(14), Some("GreenOwl"), 18, "BuddyOne", StatusKind::Kill, Some("AKM"));
+        for at in [501_000, 501_250] {
+            t.ingest_frame(std::slice::from_ref(&death), at);
+        }
+        assert_eq!(t.events.last().unwrap().action, "kill");
+        assert_eq!(t.build_teams(502_000).iter().find(|c| c.id == 18).unwrap().knocked_count, 0);
     }
 
     #[test]
@@ -7942,9 +8348,9 @@ mod tests {
         for at in [2000, 2250, 2500] {
             t2.ingest_capture(&[], &[(0, 35, 37)], at);
         }
-        let (cards, events) = t2.build_teams_and_canonical_events(true);
+        let (cards, events, slots) = t2.canonical_cards_with_slots(t2.events_for_cards(), true, None);
         assert_eq!(attackers(&t2), [20, 35]);
-        assert_eq!(t2.enemy_evidence(&cards, &events).unwrap().confirmed_count, None);
+        assert_eq!(t2.enemy_evidence(&cards, &events, &slots).unwrap().confirmed_count, None);
         let saved = crate::match_store::build_match_record(&t2, 2500, None);
         assert_eq!(saved.events.len(), 1);
         assert_eq!(saved.events[0].attacker_team, Some(20));
@@ -8114,5 +8520,359 @@ mod tests {
         t3.ingest_frame(std::slice::from_ref(&pvp), 1000);
         t3.ingest_frame(&[zone_cached], 1250);
         assert!(t3.events.is_empty());
+    }
+
+    #[test]
+    fn regression_v0981_tracker_fixes() {
+        // 1) is_weak_name catches pure <=4-digit OCR fragments even with 0/1
+        assert!(is_weak_name("2114"));
+        assert!(is_weak_name("007"));
+        assert!(!is_weak_name("[CLN] 2114"));
+
+        // 2) Player#N placeholders never match each other via names_similar or collapse across teams/45s
+        assert!(!names_similar("Player#12", "Player#13"));
+        assert!(!names_similar("Player#1", "Player1"));
+        let mut ph = MatchTracker::new(4);
+        let d1 = row(Some(8), Some("SprayerOne"), 12, "Player#12", StatusKind::Kill, Some("M416"));
+        let d2 = row(Some(8), Some("SprayerOne"), 13, "Player#13", StatusKind::Kill, Some("M416"));
+        for ts in [10_000, 10_250, 10_500, 10_750] {
+            ph.ingest_frame(std::slice::from_ref(&d1), ts);
+        }
+        for ts in [15_000, 15_250, 15_500, 15_750] {
+            ph.ingest_frame(std::slice::from_ref(&d2), ts);
+        }
+        assert_eq!(ph.events.len(), 2, "Player#12 and Player#13 must stay separate events");
+        let d3 = row(Some(9), Some("OtherKiller"), 12, "Player#12", StatusKind::Kill, Some("AWM"));
+        for ts in [25_000, 25_250, 25_500, 25_750] {
+            ph.ingest_frame(std::slice::from_ref(&d3), ts);
+        }
+        assert_eq!(ph.events.len(), 3, "second Player#12 death 15s later must not collapse");
+
+        // 3) own_roster must not let manual_nicknames[0] evict a live HUD teammate when detected_my_nick is None
+        let mut rost = MatchTracker::new(2);
+        rost.set_manual_nicknames(&["SavedMainNick".to_string()]);
+        rost.merge_detected_squad_slots(&[(0, "LiveAlice".into()), (1, "LiveBob".into())]);
+        assert_eq!(rost.own_roster(), vec!["LiveAlice".to_string(), "LiveBob".to_string()]);
+
+        // 4) merge_cause must not revert a confirmed player kill back to stale Bluezone when victim badge corrected
+        let mut zone_old = MatchEvent {
+            id: 1,
+            at_ms: 10_000,
+            last_seen_ms: Some(10_250),
+            ts_label: "00:10".into(),
+            attacker_width_px: 0,
+            victim_width_px: 60,
+            consensus_locked: false,
+            weapon_score: 0.85,
+            weapon_hits: 2,
+            confirmed_player_attack: false,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: Vec::new(),
+            attacker_team: None,
+            attacker_name: None,
+            victim_team: 17,
+            victim_name: "CedarWolf".into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("Bluezone".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+            restored: false,
+        };
+        let mut pvp_new = zone_old.clone();
+        pvp_new.last_seen_ms = Some(11_000);
+        pvp_new.victim_team = 12;
+        pvp_new.attacker_team = Some(21);
+        pvp_new.attacker_name = Some("SilverFox".into());
+        pvp_new.weapon_name = Some("M416".into());
+        pvp_new.confirmed_player_attack = true;
+        let mut merged_ev = pvp_new.clone();
+        merged_ev.merge_cause(&zone_old, 2);
+        assert_eq!(merged_ev.weapon_name.as_deref(), Some("M416"));
+        assert_eq!(merged_ev.attacker_team, Some(21));
+        zone_old.merge_cause(&pvp_new, 2);
+        assert_eq!(zone_old.weapon_name.as_deref(), Some("M416"));
+
+        // 5) distinct_clean_trailing_digits is symmetric on bad chars
+        assert_eq!(
+            distinct_clean_trailing_digits("BaSkan66", "BaSkan.06"),
+            distinct_clean_trailing_digits("BaSkan.06", "BaSkan66")
+        );
+        assert!(!distinct_clean_trailing_digits("BaSkan66", "BaSkan.06"));
+
+        // 6) Duo mode snaps implausible (>60) victim badge back to plausible observed team
+        let mut duo = MatchTracker::new(2);
+        let k1 = row(Some(17), Some("SilverFox"), 5, "EarlyVictim", StatusKind::Kill, Some("M416"));
+        let k2 = row(Some(8), Some("FinisherOne"), 87, "SilverFox", StatusKind::Kill, Some("AKM"));
+        for ts in [1000, 1250] {
+            duo.ingest_frame(std::slice::from_ref(&k1), ts);
+        }
+        for ts in [4000, 4250] {
+            duo.ingest_frame(std::slice::from_ref(&k2), ts);
+        }
+        let (cards, _) = duo.build_teams_and_canonical_events(true);
+        assert!(!cards.iter().any(|c| c.id == 87));
+        assert_eq!(cards.iter().find(|c| c.id == 17).unwrap().dead_count, 1);
+
+        // 7) merge_detected_squad_slots upgrades weak OCR fragment ("ILIVEI") to shorter clean teammate ("Fox")
+        let mut sq = MatchTracker::new(2);
+        sq.merge_detected_squad_slots(&[(0, "ILIVEI".into())]);
+        assert!(sq.merge_detected_squad_slots(&[(0, "Fox".into())]));
+        assert_eq!(sq.detected_squad_slots()[0].as_deref(), Some("Fox"));
+
+        // 8) Self-kill while knocked classifies as finish and preserves teammate's unnamed knock
+        let mut self_t = MatchTracker::new(2);
+        let kn = row(Some(5), Some("AttackerOne"), 12, "AlphaOne", StatusKind::Knock, Some("M416"));
+        let self_mol = row(Some(12), Some("AlphaOne"), 12, "AlphaOne", StatusKind::Kill, Some("Molotov"));
+        for ts in [1000, 1250] {
+            self_t.ingest_frame(std::slice::from_ref(&kn), ts);
+        }
+        for ts in [3000, 3250] {
+            self_t.ingest_frame(std::slice::from_ref(&self_mol), ts);
+        }
+        let (_, evs) = self_t.build_teams_and_canonical_events(true);
+        assert_eq!(evs[1].action, "finish");
+
+        // 9) can_replace_weapon does not let weak 0.50 cause overwrite confirmed 0.95 cause
+        let mut weak_fall = row(None, None, 12, "CedarWolf", StatusKind::Kill, Some("Fall"));
+        weak_fall.is_cause_only = true;
+        weak_fall.weapon_score = 0.50;
+        assert!(!can_replace_weapon(Some("Bluezone"), None, 0.95, 3, true, &weak_fall));
+
+        // 10) keep_current_match must NOT overwrite captured live watermark with manual_nicknames[0]
+        // and must preserve last_capture_ms across back-to-back dismissals
+        let mut km = MatchTracker::new(2);
+        km.set_manual_nicknames(&["SavedMainNick".into()]);
+        km.merge_detected_squad_slots(&[(0, "LiveAlice".into()), (1, "LiveBob".into())]);
+        km.observe_hud(Some(40), None, 10_000);
+        km.observe_hud(Some(40), None, 10_500);
+        km.current_match_id = Some("aaa111".into());
+        km.last_capture_ms = 10_500;
+        let mut cand = km.new_match("bbb222".into(), Some("LiveAlice".into()));
+        cand.last_capture_ms = 0;
+        km.proposed_match = Some(Box::new(cand));
+        km.keep_current_match();
+        assert_eq!(km.detected_my_nick.as_deref(), Some("LiveAlice"));
+        assert_eq!(km.own_roster(), vec!["LiveAlice".to_string(), "LiveBob".to_string()]);
+        assert_eq!(km.last_capture_ms, 10_500);
+        assert_eq!(km.alive_since_ms, Some(10_000));
+
+        // 11) merge_detected_squad_slots must NOT let weak "ILIVEI"/"ICLANI"/"2114" overwrite clean teammates
+        let mut sq2 = MatchTracker::new(2);
+        sq2.merge_detected_squad_slots(&[(0, "Live".into())]);
+        assert!(!sq2.merge_detected_squad_slots(&[(0, "ILIVEI".into())]));
+        assert_eq!(sq2.detected_squad_slots()[0].as_deref(), Some("Live"));
+        let mut sq3 = MatchTracker::new(2);
+        sq3.merge_detected_squad_slots(&[(0, "ALPHA".into()), (1, "Bravo".into())]);
+        assert!(!sq3.merge_detected_squad_slots(&[(0, "ICLANI".into())]));
+        assert!(!sq3.merge_detected_squad_slots(&[(0, "2114".into())]));
+        assert_eq!(sq3.detected_squad_slots()[0].as_deref(), Some("ALPHA"));
+
+        // 12) has_active_knocks must stay true when a weak knock attacker ("FOX") matches victim ("Fox")
+        let mut hk = MatchTracker::new(2);
+        hk.set_knock_timeout_secs(45);
+        let kn_fox = row(Some(5), Some("EnemyOne"), 12, "Fox", StatusKind::Knock, Some("M416"));
+        let weak_atk = row(Some(12), Some("FOX"), 5, "EnemyTwo", StatusKind::Knock, Some("AKM"));
+        let kill_e2 = row(Some(9), Some("ThirdGuy"), 5, "EnemyTwo", StatusKind::Kill, Some("AUG"));
+        for ts in [10_000, 10_250] { hk.ingest_frame(std::slice::from_ref(&kn_fox), ts); }
+        for ts in [12_000, 12_250, 12_500, 12_750] { hk.ingest_frame(std::slice::from_ref(&weak_atk), ts); }
+        for ts in [13_000, 13_250] { hk.ingest_frame(std::slice::from_ref(&kill_e2), ts); }
+        assert!(hk.has_active_knocks(15_000));
+
+        // 13) enemy_evidence at cap <= 1 invalidates stale attacked_us after a wipe-credit death
+        let mut ee = MatchTracker::new(2);
+        ee.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        ee.my_team_id = Some(37);
+        ee.observe_hud(Some(4), None, 10_000);
+        ee.observe_hud(Some(4), None, 11_000);
+        let hit_us = row(Some(20), Some("OldAttacker"), 37, "BlueHeron", StatusKind::Knock, Some("M416"));
+        for ts in [12_000, 12_250] { ee.ingest_frame(std::slice::from_ref(&hit_us), ts); }
+        ee.observe_hud(Some(4), None, 14_000);
+        let wipe_fin = row(Some(25), Some("OtherKiller"), 30, "WipedGuy", StatusKind::Kill, None);
+        for ts in [15_000, 15_250, 15_500, 15_750] { ee.ingest_frame(std::slice::from_ref(&wipe_fin), ts); }
+        ee.events.last_mut().unwrap().is_wipe_credit = true;
+        ee.observe_hud(Some(3), None, 16_000);
+        let (cards, evs, slots) = ee.canonical_cards_with_slots(ee.events_for_cards(), true, None);
+        let evd = ee.enemy_evidence(&cards, &evs, &slots).unwrap();
+        assert_eq!(evd.cap, 1);
+        assert!(evd.sightings.unwrap_or_default().iter().all(|s| s.team != 20));
+
+        // 14) enemy_evidence at cap <= 1 must NOT resurrect an old credited killer after a much later wipe-credit death
+        let mut ee2 = MatchTracker::new(2);
+        ee2.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        ee2.my_team_id = Some(37);
+        ee2.observe_hud(Some(5), None, 10_000);
+        ee2.observe_hud(Some(5), None, 11_000);
+        let old_kill = row(Some(20), Some("OldKiller"), 21, "EarlyVictim", StatusKind::Kill, Some("M416"));
+        for ts in [12_000, 12_250] { ee2.ingest_frame(std::slice::from_ref(&old_kill), ts); }
+        ee2.observe_hud(Some(4), None, 13_000);
+        for ts in (16_000..=58_000).step_by(3_000) {
+            ee2.observe_hud(Some(4), None, ts);
+        }
+        let late_wipe = row(Some(25), Some("OtherKiller"), 30, "WipedGuy", StatusKind::Kill, None);
+        for ts in [60_000, 60_250, 60_500, 60_750] { ee2.ingest_frame(std::slice::from_ref(&late_wipe), ts); }
+        ee2.events.last_mut().unwrap().is_wipe_credit = true;
+        ee2.observe_hud(Some(3), None, 61_000);
+        let (c2, e2, s2) = ee2.canonical_cards_with_slots(ee2.events_for_cards(), true, None);
+        let evd2 = ee2.enemy_evidence(&c2, &e2, &s2).unwrap();
+        assert_eq!(evd2.cap, 1);
+        assert!(evd2.sightings.unwrap_or_default().iter().all(|s| s.team != 20));
+
+        // 15) Stray 1-frame Zone glitch between two matching PvP reads (`PvP -> Zone -> PvP`)
+        // must confirm the real PvP kill (not Bluezone), while `PvP -> Zone` alone never confirms,
+        // and `PvP -> Zone -> Zone` confirms Bluezone cleanly.
+        let mut cz = MatchTracker::new(2);
+        let pvp = row(Some(10), Some("SniperOne"), 20, "TargetOne", StatusKind::Kill, Some("M416"));
+        let mut zone = row(None, None, 20, "TargetOne", StatusKind::Kill, Some("Bluezone"));
+        zone.is_cause_only = true;
+        zone.weapon_score = 0.55;
+        cz.ingest_frame(std::slice::from_ref(&pvp), 1_000);
+        cz.ingest_frame(std::slice::from_ref(&zone), 1_250);
+        assert!(cz.events.is_empty(), "single Zone after single PvP must not confirm");
+        cz.ingest_frame(std::slice::from_ref(&pvp), 1_500);
+        assert_eq!(cz.events.len(), 1);
+        assert_eq!(cz.events[0].weapon_name.as_deref(), Some("M416"));
+        assert_eq!(cz.events[0].attacker_team, Some(10));
+        assert!(cz.events[0].confirmed_player_attack);
+        assert_eq!(cz.events[0].weapon_hits, 2);
+
+        let mut pzz = MatchTracker::new(2);
+        pzz.ingest_frame(std::slice::from_ref(&pvp), 1_000);
+        pzz.ingest_frame(std::slice::from_ref(&zone), 1_250);
+        pzz.ingest_frame(std::slice::from_ref(&zone), 1_500);
+        assert_eq!(pzz.events.len(), 1);
+        assert_eq!(pzz.events[0].weapon_name.as_deref(), Some("Bluezone"));
+        assert_eq!(pzz.events[0].attacker_team, None);
+
+        // 16) Cached frame between two independent clean PvP reads must not clear player_rechecks
+        let mut rc = MatchTracker::new(2);
+        rc.ingest_frame(std::slice::from_ref(&zone), 1_000);
+        rc.ingest_frame(std::slice::from_ref(&zone), 1_250);
+        assert_eq!(rc.events.len(), 1);
+        assert_eq!(rc.events[0].weapon_name.as_deref(), Some("Bluezone"));
+        let mut pvp_cached = pvp.clone();
+        pvp_cached.cached_attack = true;
+        rc.ingest_frame(std::slice::from_ref(&pvp), 1_500);
+        rc.ingest_frame(std::slice::from_ref(&pvp_cached), 1_750);
+        rc.ingest_frame(std::slice::from_ref(&pvp), 2_000);
+        assert_eq!(rc.events[0].weapon_name.as_deref(), Some("M416"));
+        assert_eq!(rc.events[0].attacker_team, Some(10));
+
+        // 17) vote_attacker_team must drop non-current anonymous glitch votes on first named frame
+        let mut votes = vec![(15u8, 1u32), (20u8, 5u32)];
+        let named_glitch = row(Some(15), Some("EnemyOne"), 30, "VictimOne", StatusKind::Knock, Some("M416"));
+        let next = vote_attacker_team(&mut votes, Some(20), None, &named_glitch, 2);
+        assert_eq!(next, Some(20), "single named glitch must not overturn team #20");
+
+        // 18) enemy_evidence at cap <= 1 keeps final enemy whose kill triggered a third-party wipe-credit on the same victim team
+        let mut ee3 = MatchTracker::new(2);
+        ee3.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        ee3.my_team_id = Some(37);
+        ee3.observe_hud(Some(5), None, 10_000);
+        ee3.observe_hud(Some(5), None, 11_000);
+        let our_kn = row(Some(37), Some("CedarWolf"), 30, "AlphaMate", StatusKind::Knock, Some("M416"));
+        for ts in [12_000, 12_250] { ee3.ingest_frame(std::slice::from_ref(&our_kn), ts); }
+        ee3.observe_hud(Some(5), None, 13_000);
+        let enemy_wipe = row(Some(20), Some("LastEnemy"), 30, "BravoMate", StatusKind::Kill, Some("AKM"));
+        for ts in [15_000, 15_250] { ee3.ingest_frame(std::slice::from_ref(&enemy_wipe), ts); }
+        let our_credit = row(Some(37), Some("CedarWolf"), 30, "AlphaMate", StatusKind::Kill, None);
+        for ts in [15_250, 15_500, 15_750, 16_000] { ee3.ingest_frame(std::slice::from_ref(&our_credit), ts); }
+        ee3.events.last_mut().unwrap().is_wipe_credit = true;
+        ee3.observe_hud(Some(3), None, 16_000);
+        let (c3, e3, s3) = ee3.canonical_cards_with_slots(ee3.events_for_cards(), true, None);
+        let evd3 = ee3.enemy_evidence(&c3, &e3, &s3).unwrap();
+        assert_eq!(evd3.cap, 1);
+        assert!(evd3.sightings.unwrap_or_default().iter().any(|s| s.team == 20));
+
+        // 19) merge_detected_squad_slots protects 4-5 char ALL-CAPS watermark/dead player from 1-frame spectator overwrite
+        let mut prot = MatchTracker::new(2);
+        prot.set_detected_my_nick("ALEX");
+        prot.merge_detected_squad_slots(&[(0, "ALEX".into()), (1, "Bravo".into())]);
+        let death_alex = row(Some(9), Some("Killer"), 4, "ALEX", StatusKind::Kill, Some("M416"));
+        for ts in [10_000, 10_250] { prot.ingest_frame(std::slice::from_ref(&death_alex), ts); }
+        assert!(!prot.merge_detected_squad_slots(&[(0, "SpectatedEnemy".into())]));
+        assert_eq!(prot.detected_squad_slots()[0].as_deref(), Some("ALEX"));
+
+        // 20) build_teams never emits two is_mine: true cards when sentinel team 0 coexists with confirmed my_team_id
+        let mut dm = MatchTracker::new(1);
+        dm.set_detected_my_nick("HeroOne");
+        dm.my_team_id = Some(12);
+        dm.events.push(MatchEvent {
+            id: 1,
+            ts_label: "00:01".into(),
+            at_ms: 1_000,
+            last_seen_ms: Some(1_000),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: true,
+            weapon_score: 0.9,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(20, 2)],
+            attacker_team: Some(20),
+            attacker_name: Some("EnemyOne".into()),
+            victim_team: 0,
+            victim_name: "OldPartner".into(),
+            action: "knock".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        });
+        let hero_kill = row(Some(12), Some("HeroOne"), 20, "EnemyOne", StatusKind::Kill, Some("AKM"));
+        for ts in [2_000, 2_250] { dm.ingest_frame(std::slice::from_ref(&hero_kill), ts); }
+        let mine_cards: Vec<u8> = dm.build_teams(3_000).into_iter().filter(|t| t.is_mine).map(|t| t.id).collect();
+        assert_eq!(mine_cards, vec![12]);
+
+        // 21) weak OCR fragment "ILIVEI" must not beat clean short name "Live" in primary_my_nick/own_roster/set_detected_my_nick
+        let mut wn = MatchTracker::new(2);
+        wn.merge_detected_squad_slots(&[(0, "ILIVEI".into())]);
+        wn.set_detected_my_nick("Live");
+        assert_eq!(wn.primary_my_nick().as_deref(), Some("Live"));
+        assert_eq!(wn.own_roster(), vec!["Live".to_string()]);
+        assert!(!wn.set_detected_my_nick("ILIVEI"));
+        assert_eq!(wn.detected_my_nick.as_deref(), Some("Live"));
+
+        // 22) restore_from_session captures live unbound prev_started before falling back to s.pre_bind_started_unix
+        let mut sess_src = MatchTracker::new(2);
+        sess_src.current_match_id = Some("abc123".into());
+        sess_src.started_at_unix = Some(1_700_000_100);
+        sess_src.pre_bind_started_unix = Some(1_700_000_200);
+        let sess = SessionState::from_tracker(&sess_src);
+        let mut live_unbound = MatchTracker::new(2);
+        live_unbound.started_at_unix = Some(1_700_000_300);
+        live_unbound.restore_from_session(&sess);
+        assert_eq!(live_unbound.pre_bind_started_unix, Some(1_700_000_300));
+        let mut fresh_unbound = MatchTracker::new(2);
+        fresh_unbound.restore_from_session(&sess);
+        assert_eq!(fresh_unbound.pre_bind_started_unix, Some(1_700_000_200));
+
+        // 23) Similarly named rival (`#17 SilverFalconY`) with implausible badge `#87` killing
+        // our `#37 SilverFalconX` must NOT collapse into a `#37 -> #37` self-kill; all 3 kills stay counted
+        let mut rv = MatchTracker::new(2);
+        rv.set_detected_my_nick("SilverFalconX");
+        rv.merge_detected_squad_slots(&[(0, "SilverFalconX".into()), (1, "PartnerTwo".into())]);
+        let own_k = row(Some(37), Some("SilverFalconX"), 11, "FirstTarget", StatusKind::Kill, Some("M416"));
+        let rival_k = row(Some(17), Some("SilverFalconY"), 12, "SecondTarget", StatusKind::Kill, Some("AKM"));
+        let bad_badge_k = row(Some(87), Some("SilverFalconY"), 37, "SilverFalconX", StatusKind::Kill, Some("AUG"));
+        for ts in [1_000, 1_250] { rv.ingest_frame(std::slice::from_ref(&own_k), ts); }
+        for ts in [2_000, 2_250] { rv.ingest_frame(std::slice::from_ref(&rival_k), ts); }
+        for ts in [3_000, 3_250] { rv.ingest_frame(std::slice::from_ref(&bad_badge_k), ts); }
+        let (rv_cards, rv_evs) = rv.build_teams_and_canonical_events(false);
+        assert_eq!(rv_evs.len(), 3);
+        assert_eq!(rv_evs[2].attacker_team, Some(17));
+        assert_eq!(rv_evs[2].attacker_name.as_deref(), Some("SilverFalconY"));
+        assert_eq!(rv_evs[2].victim_team, 37);
+        assert_eq!(rv_evs[2].victim_name, "SilverFalconX");
+        let total_card_kills: u32 = rv_cards.iter().map(|c| c.total_kills).sum();
+        assert_eq!(total_card_kills, 3);
+        let rival_card = rv_cards.iter().find(|c| c.id == 17).unwrap();
+        assert_eq!(rival_card.total_kills, 2);
     }
 }

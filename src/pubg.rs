@@ -305,14 +305,22 @@ fn validate_api_key(raw: &str, err: &'static str) -> ApiResult<String> {
     Ok(key.to_owned())
 }
 
-pub fn read_key(file: &str) -> ApiResult<String> {
+pub fn read_key_in_dir(base_dir: &Path, file: &str) -> ApiResult<String> {
     let file = file.trim();
     if file.is_empty() {
         let env_val = std::env::var("PUBG_API_KEY").map_err(|_| "apiKeySource")?;
         return validate_api_key(&env_val, "apiKeySource");
     }
+    let path = {
+        let p = Path::new(file);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            base_dir.join(p)
+        }
+    };
     use std::io::Read;
-    let f = std::fs::File::open(file).map_err(|_| "apiKeySource")?;
+    let f = std::fs::File::open(path).map_err(|_| "apiKeySource")?;
     if !f.metadata().map(|m| m.is_file()).unwrap_or(false) {
         return Err("apiKeySource");
     }
@@ -490,11 +498,11 @@ impl AutoNames {
 
 pub fn sync(dir: &Path, player: &str, file: &str, cancelled: &AtomicBool) -> ApiResult<Value> {
     crate::nicknames::ensure_files(dir).map_err(|_| "listError")?;
-    let mut state = AutoNames::load(dir).map_err(|_| "autoFileError")?;
+    let mut state = AutoNames::load_or_quarantine(dir).map_err(|_| "autoFileError")?;
     if !state.player.eq_ignore_ascii_case(player) {
         state.processed.clear();
     }
-    let key = read_key(file)?;
+    let key = read_key_in_dir(dir, file)?;
     let recent = history(player, &key, 14, &state.processed, cancelled, |_, _| {})?;
     save_sync(dir, player, state, recent, cancelled)
 }

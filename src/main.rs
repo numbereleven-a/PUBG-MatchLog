@@ -16,7 +16,7 @@ mod tracker;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -57,11 +57,13 @@ use crate::debug_log::DebugLogger;
 use crate::hotkeys::{HotkeyAction, HotkeyBindings, HotkeyManager, HotkeyStatus};
 use crate::icons::{resolve_assets_dir, IconBank};
 use crate::match_store::{
-    build_match_record, clear_session_state, analytics_with_names, delete_match_record,
-    find_archived_match, load_archive_backups, load_match_detail, load_session_state, merge_archive_records, now_unix_secs,
-    resolve_archive_dir, save_archive_backups, save_existing_match_record, save_match_record,
-    save_recovery_state, save_session_state, set_match_outcome,
-    temp_manual_archive_paths, unique_post_reset_archive_key, unix_to_local_ymd, AnalyticsReport,
+    analytics_with_names, build_match_record, clear_session_state, delete_match_record,
+    delete_match_record_with_start, find_archived_match_near, load_archive_backups,
+    load_match_detail, load_session_state, matches_resumable_base_id, merge_archive_records,
+    now_unix_secs, records_same_match, resolve_archive_dir, save_archive_backups,
+    save_existing_match_record, save_match_record, save_recovery_state, save_session_state,
+    set_match_outcome, temp_manual_archive_paths, unique_post_reset_archive_key,
+    unique_same_day_archive_key, unix_to_local_hhmmss, unix_to_local_ymd, AnalyticsReport,
     MatchRecord,
 };
 use crate::ocr::WinOcr;
@@ -125,7 +127,7 @@ enum UserEvent {
     Synced(Result<serde_json::Value, &'static str>),
     KeyDialogDone(Option<PathBuf>),
     Snapshot(Box<UiSnapshot>),
-    Analytics(Box<AnalyticsReport>),
+    Analytics(u64, Box<AnalyticsReport>),
     MatchDetail(Box<Option<MatchRecord>>),
     Toast(ToastNotice),
     Hotkey(HotkeyAction),
@@ -203,6 +205,7 @@ enum WorkerCmd {
     OpenLogsDir,
     ClearFeed,
     Reset,
+    FinishLobbyMatch,
     RequestSnapshot,
     Shutdown,
 }
@@ -373,10 +376,12 @@ fn open_safe_directory_in_explorer(dir: &Path) -> bool {
         return false;
     }
     let win_dir = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    Command::new(win_dir.join("explorer.exe"))
+    let exe = win_dir.join("explorer.exe");
+    Command::new(&exe)
         .arg(&clean)
         .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
+        .or_else(|_| Command::new(&exe).arg(&clean).spawn())
         .is_ok()
 }
 
@@ -390,10 +395,13 @@ fn open_name_file(dir: &Path, file: &str) -> bool {
         return false;
     }
     let system = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    Command::new(system.join("notepad.exe"))
-        .arg(dir.join(file))
+    let exe = system.join("notepad.exe");
+    let target = dir.join(file);
+    Command::new(&exe)
+        .arg(&target)
         .creation_flags(CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
+        .or_else(|_| Command::new(&exe).arg(&target).spawn())
         .is_ok()
 }
 
@@ -642,6 +650,7 @@ fn run_bench_video(
             } else {
                 None
             },
+            ts_ms,
         );
         if let Some(err) = ocr.take_ppocr_error() {
             eprintln!("PP-OCR runtime error (falling back to Windows OCR): {err}");
@@ -849,6 +858,8 @@ fn run_gui() -> Result<(), String> {
     let worker_settings = initial_settings.clone();
     let worker_preview = Arc::clone(&preview_png);
     let worker_hotkeys = Arc::clone(&hotkeys);
+    let analytics_gen = Arc::new(AtomicU64::new(0));
+    let worker_analytics_gen = Arc::clone(&analytics_gen);
 
     let mut worker_handle = Some(thread::spawn(move || {
         worker_loop(
@@ -856,6 +867,7 @@ fn run_gui() -> Result<(), String> {
             worker_settings,
             worker_preview,
             worker_hotkeys,
+            worker_analytics_gen,
             cmd_rx,
             worker_proxy,
             worker_done,
@@ -874,6 +886,7 @@ fn run_gui() -> Result<(), String> {
     let mut next_sync = nicknames::AutoNames::load(&base_dir)
         .map(|state| state.next_sync(&sync_player, now_unix_secs())).unwrap_or(0);
     let mut pending_names = Vec::new();
+    let mut ui_ready = false;
     let mut file_dialog_open = false;
     let dialog_thread_id = Arc::new(AtomicU32::new(0));
     let dialog_proxy = proxy.clone();
@@ -885,7 +898,7 @@ fn run_gui() -> Result<(), String> {
                 let _ = webview.evaluate_script(&format!("window.applyTools?.({data});"));
             }
             Event::UserEvent(UserEvent::SyncTick) => {
-                if sync_player.is_empty() || sync_cancel.is_some() || import_cancel.is_some()
+                if !ui_ready || sync_player.is_empty() || sync_cancel.is_some() || import_cancel.is_some()
                     || now_unix_secs() < next_sync {
                     return;
                 }
@@ -950,10 +963,12 @@ fn run_gui() -> Result<(), String> {
                     let _ = webview.evaluate_script(&js);
                 }
             }
-            Event::UserEvent(UserEvent::Analytics(report)) => {
-                if let Ok(json) = serde_json::to_string(report.as_ref()) {
-                    let js = format!("window.applyAnalytics && window.applyAnalytics({json});");
-                    let _ = webview.evaluate_script(&js);
+            Event::UserEvent(UserEvent::Analytics(gen, report)) => {
+                if analytics_gen.load(Ordering::SeqCst) == gen {
+                    if let Ok(json) = serde_json::to_string(report.as_ref()) {
+                        let js = format!("window.applyAnalytics && window.applyAnalytics({json});");
+                        let _ = webview.evaluate_script(&js);
+                    }
                 }
             }
             Event::UserEvent(UserEvent::MatchDetail(rec)) => {
@@ -1044,6 +1059,7 @@ fn run_gui() -> Result<(), String> {
                 if let Ok(msg) = serde_json::from_str::<IpcCommand>(&raw) {
                     match msg.cmd.as_str() {
                         "ready" => {
+                            ui_ready = true;
                             let _ = cmd_tx.send(WorkerCmd::ReloadNames);
                             let _ = cmd_tx.send(WorkerCmd::LogLine("UI_READY".to_string()));
                             let _ = cmd_tx.send(WorkerCmd::RequestSnapshot);
@@ -1092,7 +1108,7 @@ fn run_gui() -> Result<(), String> {
                             let days = msg.period_days.unwrap_or(14);
                             thread::spawn(move || {
                                 let result = nicknames::Lists::load(&dir).map_err(|_| "listError").and_then(|lists| {
-                                    let key = match key { Some(value) => value, None => pubg::read_key(&file)? };
+                                    let key = match key { Some(value) => value, None => pubg::read_key_in_dir(&dir, &file)? };
                                     pubg::fetch(&nick, &key, days, &lists, archive.as_deref(), &cancel, |done, total| {
                                         let _ = events.send_event(UserEvent::Tools(json!({"kind":"progress","done":done,"total":total})));
                                     })
@@ -1101,16 +1117,35 @@ fn run_gui() -> Result<(), String> {
                             });
                         }
                         "cancel_names" => {
-                            if let Some(c) = &import_cancel { c.store(true, Ordering::Relaxed); }
-                            pending_names.clear();
+                            if let Some(c) = &import_cancel {
+                                c.store(true, Ordering::Relaxed);
+                                pending_names.clear();
+                            } else if !pending_names.is_empty() {
+                                pending_names.clear();
+                                let _ = webview.evaluate_script(
+                                    "window.applyTools?.({kind:'failure',message:'apiCancelled'});",
+                                );
+                            }
                         }
-                        "append_names" if !pending_names.is_empty() => {
-                            let _ = cmd_tx.send(WorkerCmd::AppendNames(std::mem::take(&mut pending_names)));
+                        "append_names" => {
+                            if pending_names.is_empty() {
+                                let _ = webview.evaluate_script(
+                                    "window.applyTools?.({kind:'failure',message:'apiCancelled'});",
+                                );
+                            } else {
+                                let _ = cmd_tx.send(WorkerCmd::AppendNames(std::mem::take(&mut pending_names)));
+                            }
                         }
                         "clear_feed" => { let _ = cmd_tx.send(WorkerCmd::ClearFeed); }
                         "reset" => {
                             let _ = cmd_tx.send(WorkerCmd::LogLine("IPC_RX cmd=reset".into()));
                             let _ = cmd_tx.send(WorkerCmd::Reset);
+                        }
+                        "finish_lobby_match" => {
+                            let _ = cmd_tx.send(WorkerCmd::LogLine(
+                                "IPC_RX cmd=finish_lobby_match".into(),
+                            ));
+                            let _ = cmd_tx.send(WorkerCmd::FinishLobbyMatch);
                         }
                         "select_monitor" => {
                             if let Some(idx) = msg.monitor_index {
@@ -1480,8 +1515,8 @@ impl ArchiveBackups {
     fn load(&mut self, base_dir: &std::path::Path) -> Result<(), String> {
         if !self.loaded {
             let waiting = load_archive_backups(base_dir)?;
-            let during_outage = std::mem::replace(&mut self.records, waiting);
-            for record in during_outage {
+            let during_outage = std::mem::take(&mut self.records);
+            for record in waiting.into_iter().chain(during_outage) {
                 self.insert(record);
             }
             self.loaded = true;
@@ -1491,7 +1526,14 @@ impl ArchiveBackups {
 
     fn insert(&mut self, record: MatchRecord) {
         if let Some(existing) = self.records.iter_mut().find(|saved| {
-            saved.date == record.date && saved.match_id == record.match_id
+            saved.match_id == record.match_id
+                && records_same_match(
+                    &saved.date,
+                    saved.started_at_unix,
+                    &record.date,
+                    record.started_at_unix,
+                    &record.match_id,
+                )
         }) {
             *existing = if existing.updated_at_unix > record.updated_at_unix {
                 merge_archive_records(&record, existing)
@@ -1504,9 +1546,132 @@ impl ArchiveBackups {
     }
 
     fn find(&self, match_id: &str) -> Option<&MatchRecord> {
-        self.records.iter().filter(|record| record.match_id == match_id)
-            .max_by(|a, b| a.date.cmp(&b.date))
+        self.find_near(match_id, None)
     }
+
+    fn find_near(&self, match_id: &str, near_unix: Option<u64>) -> Option<&MatchRecord> {
+        let matching = || {
+            self.records
+                .iter()
+                .filter(|record| {
+                    !record.from_video && matches_resumable_base_id(&record.match_id, match_id)
+                })
+        };
+        if let Some(near) = near_unix.filter(|&t| t > 0) {
+            let near_date = unix_to_local_ymd(near);
+            if let Some(in_window) = matching()
+                .filter(|rec| {
+                    records_same_match(&near_date, near, &rec.date, rec.started_at_unix, match_id)
+                })
+                .max_by(|a, b| {
+                    a.updated_at_unix
+                        .cmp(&b.updated_at_unix)
+                        .then_with(|| a.started_at_unix.cmp(&b.started_at_unix))
+                })
+            {
+                return Some(in_window);
+            }
+        }
+        matching().max_by(|a, b| {
+            a.date
+                .cmp(&b.date)
+                .then_with(|| a.updated_at_unix.cmp(&b.updated_at_unix))
+                .then_with(|| a.started_at_unix.cmp(&b.started_at_unix))
+        })
+    }
+}
+
+fn load_resumable_match(
+    archive_dir: &std::path::Path,
+    backups: &ArchiveBackups,
+    match_id: &str,
+) -> Option<MatchRecord> {
+    load_resumable_match_near(archive_dir, backups, match_id, None)
+}
+
+fn load_resumable_match_near(
+    archive_dir: &std::path::Path,
+    backups: &ArchiveBackups,
+    match_id: &str,
+    near_unix: Option<u64>,
+) -> Option<MatchRecord> {
+    let backed = backups.find_near(match_id, near_unix).cloned();
+    let archived = find_archived_match_near(archive_dir, match_id, near_unix);
+    match (archived, backed) {
+        (Some(a), Some(b)) => {
+            if a.match_id == b.match_id
+                && records_same_match(
+                    &a.date,
+                    a.started_at_unix,
+                    &b.date,
+                    b.started_at_unix,
+                    &a.match_id,
+                )
+            {
+                Some(if a.updated_at_unix > b.updated_at_unix {
+                    merge_archive_records(&b, &a)
+                } else {
+                    merge_archive_records(&a, &b)
+                })
+            } else if let Some(near) = near_unix.filter(|&t| t > 0) {
+                let near_date = unix_to_local_ymd(near);
+                let a_in =
+                    records_same_match(&near_date, near, &a.date, a.started_at_unix, match_id);
+                let b_in =
+                    records_same_match(&near_date, near, &b.date, b.started_at_unix, match_id);
+                if a_in && !b_in {
+                    Some(a)
+                } else if b_in && !a_in {
+                    Some(b)
+                } else if (a.date.as_str(), a.updated_at_unix) >= (b.date.as_str(), b.updated_at_unix)
+                {
+                    Some(a)
+                } else {
+                    Some(b)
+                }
+            } else if (a.date.as_str(), a.updated_at_unix) >= (b.date.as_str(), b.updated_at_unix) {
+                Some(a)
+            } else {
+                Some(b)
+            }
+        }
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn restore_live_archive(
+    tracker: &mut MatchTracker,
+    archive_dir: &Path,
+    backups: &ArchiveBackups,
+    match_id: &str,
+) -> bool {
+    let started = tracker.started_at_unix.unwrap_or_else(now_unix_secs);
+    let Some(mut rec) = load_resumable_match_near(archive_dir, backups, match_id, Some(started))
+    else {
+        return false;
+    };
+    let date = unix_to_local_ymd(started);
+    if !records_same_match(&date, started, &rec.date, rec.started_at_unix, match_id) {
+        // A reused ID on the same day uses a `_dHHMMSS` key so it stays separate from the earlier
+        // game yet remains discoverable if this second game re-binds later.
+        if date == rec.date {
+            tracker.archive_key = Some(unique_same_day_archive_key(
+                archive_dir,
+                &date,
+                match_id,
+                started,
+                &backups.records,
+            ));
+        }
+        return false;
+    }
+    if rec.started_at_unix == 0 {
+        rec.started_at_unix = started;
+    }
+    tracker.restore_from_record(&rec);
+    true
 }
 
 fn flush_archive_backups(
@@ -1521,7 +1686,7 @@ fn flush_archive_backups(
     }
     let fallback_dir = base_dir.join("pending_matches");
     if fallback_dir.is_dir() {
-        for record in crate::match_store::load_all_matches(&fallback_dir) {
+        for record in crate::match_store::load_archive_files(&fallback_dir) {
             let date = record.date.clone();
             let id = record.match_id.clone();
             backups.insert(record);
@@ -1586,15 +1751,30 @@ fn archive_superseded_pending_session(
     unsaved_archive_backups: &mut ArchiveBackups,
     logger: &mut DebugLogger,
 ) -> Option<ToastNotice> {
-    let key = sess.archive_key.as_deref().or(sess.match_id.as_deref())?;
+    if sess.events.is_empty() {
+        return None;
+    }
+    let fallback_key = format!("manual_{}", unix_to_local_hhmmss(sess.started_at_unix));
+    let key = sess
+        .archive_key
+        .as_deref()
+        .or(sess.match_id.as_deref())
+        .unwrap_or(fallback_key.as_str());
     let archived = load_match_detail(archive_dir, &sess.date, key);
     let already_saved = archived.is_some_and(|rec| {
-        rec.updated_at_unix >= sess.updated_at_unix
-            && sess.events.iter().all(|event| {
-                rec.events
-                    .iter()
-                    .any(|other| crate::match_store::event_key(event) == crate::match_store::event_key(other))
-            })
+        if rec.updated_at_unix < sess.updated_at_unix {
+            return false;
+        }
+        let mut need = std::collections::BTreeMap::new();
+        for event in &sess.events {
+            *need.entry(crate::match_store::event_key(event)).or_insert(0usize) += 1;
+        }
+        let mut have = std::collections::BTreeMap::new();
+        for other in &rec.events {
+            *have.entry(crate::match_store::event_key(other)).or_insert(0usize) += 1;
+        }
+        need.into_iter()
+            .all(|(k, cnt)| have.get(&k).copied().unwrap_or(0) >= cnt)
     });
     if already_saved {
         return None;
@@ -1616,6 +1796,179 @@ fn archive_superseded_pending_session(
         return Some(ToastNotice::error("archive_error", e));
     }
     None
+}
+
+fn is_session_fresh(sess: &crate::match_store::SessionState, now_unix: u64) -> bool {
+    let ref_ts = sess.updated_at_unix.max(sess.started_at_unix);
+    ref_ts > 0 && now_unix.saturating_sub(ref_ts) <= 6 * 3600
+}
+
+fn restore_startup_session(
+    base_dir: &Path,
+    archive_dir: &Path,
+    settings: &AppSettings,
+    tracker: &mut MatchTracker,
+    unsaved_archive_backups: &mut ArchiveBackups,
+    logger: &mut DebugLogger,
+    now_unix: u64,
+) -> Option<crate::match_store::SessionState> {
+    let mut pending_session = load_session_state(base_dir)
+        .filter(|s| s.match_id.is_some() && (!s.events.is_empty() || s.unbound.is_some()));
+    // A bound nested session contains the match captured while waiting for manual confirmation.
+    if pending_session
+        .as_ref()
+        .and_then(|s| s.unbound.as_ref())
+        .is_some_and(|u| u.match_id.is_some())
+    {
+        let mut session = pending_session.take().unwrap();
+        let nested = session.unbound.take().unwrap();
+        if is_session_fresh(&session, now_unix) || is_session_fresh(&nested, now_unix) {
+            session.unbound = Some(nested);
+            tracker.restore_from_session(&session);
+        } else {
+            if settings.archive_matches_enabled {
+                let _ = archive_superseded_pending_session(
+                    &session,
+                    base_dir,
+                    archive_dir,
+                    unsaved_archive_backups,
+                    logger,
+                );
+                let _ = archive_superseded_pending_session(
+                    &nested,
+                    base_dir,
+                    archive_dir,
+                    unsaved_archive_backups,
+                    logger,
+                );
+            }
+            clear_session_state(base_dir);
+        }
+    }
+    if let Some(s) = pending_session.as_mut() {
+        if let Some(unbound) = s.unbound.take().filter(|u| !u.events.is_empty()) {
+            if is_session_fresh(&unbound, now_unix) {
+                tracker.restore_from_session(&unbound);
+            } else {
+                logger.line(&format!(
+                    "STALE_UNBOUND_SESSION_ARCHIVED date={} events={}",
+                    unbound.date,
+                    unbound.events.len()
+                ));
+                if settings.archive_matches_enabled {
+                    let _ = archive_superseded_pending_session(
+                        &unbound,
+                        base_dir,
+                        archive_dir,
+                        unsaved_archive_backups,
+                        logger,
+                    );
+                }
+            }
+        }
+        logger.line(&format!(
+            "SESSION_RECOVERY_READY match_id={:?} events={}",
+            s.match_id,
+            s.events.len()
+        ));
+    }
+    if pending_session
+        .as_ref()
+        .is_some_and(|s| s.events.is_empty())
+    {
+        pending_session = None;
+        clear_session_state(base_dir);
+    }
+    pending_session
+}
+
+fn finish_video_lobby_match(
+    archive_dir: &Path,
+    settings: &AppSettings,
+    tracker: &mut MatchTracker,
+    parser: &mut FrameParser,
+    video_clock_ms: u64,
+    logger: &mut DebugLogger,
+) -> Result<Option<PathBuf>, String> {
+    let saved = if settings.archive_matches_enabled && !tracker.events.is_empty() {
+        tracker.started_at_unix.get_or_insert_with(now_unix_secs);
+        let path = save_match_record(archive_dir, tracker, video_clock_ms)?;
+        logger.line(&format!(
+            "VIDEO_MATCH_ARCHIVED_LOBBY file={}",
+            log_path_label(&path)
+        ));
+        Some(path)
+    } else {
+        None
+    };
+    tracker.reset();
+    tracker.use_absolute_ts = true;
+    parser.clear_cache();
+    Ok(saved)
+}
+
+fn delete_archived_match_everywhere(
+    base_dir: &Path,
+    archive_dir: &Path,
+    unsaved_archive_backups: &mut ArchiveBackups,
+    pending_session: &mut Option<crate::match_store::SessionState>,
+    live_tracker: &MatchTracker,
+    date: &str,
+    match_id: &str,
+) -> Result<(), String> {
+    unsaved_archive_backups.load(base_dir)?;
+    let target_started = load_match_detail(archive_dir, date, match_id)
+        .map(|r| r.started_at_unix)
+        .filter(|&s| s > 0)
+        .or_else(|| {
+            unsaved_archive_backups
+                .records
+                .iter()
+                .find(|r| r.date == date && r.match_id == match_id && r.started_at_unix > 0)
+                .map(|r| r.started_at_unix)
+        })
+        .or_else(|| {
+            load_match_detail(&base_dir.join("pending_matches"), date, match_id)
+                .map(|r| r.started_at_unix)
+                .filter(|&s| s > 0)
+        });
+
+    delete_match_record_with_start(
+        &base_dir.join("pending_matches"),
+        date,
+        match_id,
+        target_started,
+    )?;
+    delete_match_record_with_start(archive_dir, date, match_id, target_started)?;
+
+    let ref_started = target_started.unwrap_or(0);
+    let remaining: Vec<_> = unsaved_archive_backups
+        .records
+        .iter()
+        .filter(|rec| {
+            !(rec.match_id == match_id
+                && records_same_match(date, ref_started, &rec.date, rec.started_at_unix, match_id))
+        })
+        .cloned()
+        .collect();
+    if remaining.len() != unsaved_archive_backups.records.len() {
+        save_archive_backups(base_dir, &remaining)?;
+        unsaved_archive_backups.records = remaining;
+        unsaved_archive_backups.memory_only = false;
+    }
+
+    if pending_session.as_ref().is_some_and(|s| {
+        s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(match_id)
+            && records_same_match(date, ref_started, &s.date, s.started_at_unix, match_id)
+    }) {
+        if live_tracker.events.is_empty() {
+            clear_session_state(base_dir);
+        } else {
+            save_session_state(base_dir, live_tracker)?;
+        }
+        *pending_session = None;
+    }
+    Ok(())
 }
 
 fn live_tracker_matches_archive(tracker: &MatchTracker, date: &str, match_id: &str) -> bool {
@@ -1673,7 +2026,7 @@ fn handle_match_watermark(
         }
         MatchIdTransition::Bound(id) => {
             let mut toast = None;
-            if manually_reset_match_id.as_deref() == Some(id.as_str()) {
+            if is_live_mode && manually_reset_match_id.as_deref() == Some(id.as_str()) {
                 let started = tracker.started_at_unix.unwrap_or_else(now_unix_secs);
                 let date = unix_to_local_ymd(started);
                 let post_reset_key = unique_post_reset_archive_key(
@@ -1704,17 +2057,44 @@ fn handle_match_watermark(
                 }
                 return (true, toast);
             }
+            tracker.archive_key = None;
             if is_live_mode {
                 if let Err(e) = unsaved_archive_backups.load(base_dir) {
                     logger.line(&format!("ARCHIVE_QUEUE_LOAD_ERR {e}"));
                 }
                 if let Some(sess) = pending_session.as_ref() {
-                    if sess.match_id.as_deref() == Some(id.as_str()) && !sess.events.is_empty() {
+                    let started = tracker.started_at_unix.unwrap_or_else(now_unix_secs);
+                    if sess.match_id.as_deref() == Some(id.as_str())
+                        && !sess.events.is_empty()
+                        && records_same_match(
+                            &unix_to_local_ymd(started), started, &sess.date, sess.started_at_unix, &id,
+                        )
+                    {
                         tracker.restore_from_session(sess);
-                        if let Some(record) = unsaved_archive_backups.find(
-                            sess.archive_key.as_deref().unwrap_or(&id),
-                        ) {
-                            tracker.restore_from_record(record);
+                        let resume_key = sess.archive_key.as_deref().unwrap_or(&id);
+                        let candidate = if settings.archive_matches_enabled {
+                            load_resumable_match(archive_dir, unsaved_archive_backups, resume_key)
+                        } else {
+                            unsaved_archive_backups.find(resume_key).cloned()
+                        };
+                        if let Some(record) = candidate.filter(|r| {
+                            records_same_match(
+                                &sess.date,
+                                sess.started_at_unix,
+                                &r.date,
+                                r.started_at_unix,
+                                resume_key,
+                            )
+                        }) {
+                            let prev_start = tracker.started_at_unix;
+                            tracker.restore_from_record(&record);
+                            if let (Some(a), Some(b)) =
+                                (prev_start.filter(|&s| s > 0), tracker.started_at_unix)
+                            {
+                                if b == 0 || a < b {
+                                    tracker.started_at_unix = Some(a);
+                                }
+                            }
                         }
                         *pending_session = None;
                         logger.line(&format!(
@@ -1745,32 +2125,30 @@ fn handle_match_watermark(
                         }
                     }
                 }
-                if settings.archive_matches_enabled {
-                    if let Some(rec) = unsaved_archive_backups.find(&id).cloned()
-                        .or_else(|| find_archived_match(archive_dir, &id))
+                if settings.archive_matches_enabled
+                    && restore_live_archive(tracker, archive_dir, unsaved_archive_backups, &id)
+                {
+                    *pending_session = None;
+                    logger.line(&format!(
+                        "MATCH_RESUMED_ARCHIVE id={id} events={}",
+                        tracker.events.len()
+                    ));
+                    if temp_manual_archive_paths(archive_dir, tracker)
+                        .iter()
+                        .any(|p| p.is_file())
                     {
-                        tracker.restore_from_record(&rec);
-                        *pending_session = None;
-                        logger.line(&format!(
-                            "MATCH_RESUMED_ARCHIVE id={id} events={}",
-                            tracker.events.len()
-                        ));
-                        if temp_manual_archive_paths(archive_dir, tracker)
-                            .iter()
-                            .any(|p| p.is_file())
-                        {
-                            if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
-                                logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
-                                toast = Some(ToastNotice::error("archive_error", e));
-                            }
+                        if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
+                            logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
+                            toast = Some(ToastNotice::error("archive_error", e));
                         }
-                        return (true, toast);
                     }
+                    return (true, toast);
                 }
             }
-            *pending_session = None;
+            if is_live_mode {
+                *pending_session = None;
+            }
             tracker.current_match_id = Some(id.clone());
-            tracker.archive_key = None;
             tracker.match_status = if tracker.events.is_empty() {
                 "new".to_string()
             } else {
@@ -1917,7 +2295,9 @@ fn apply_switch_to_new_match(
             }
         }
     }
-    *manually_reset_match_id = None;
+    if is_live_mode {
+        *manually_reset_match_id = None;
+    }
     parser.clear_cache();
     if let Some(candidate) = tracker.proposed_match.take() {
         *tracker = *candidate;
@@ -1926,28 +2306,19 @@ fn apply_switch_to_new_match(
     }
     tracker.use_absolute_ts = !is_live_mode;
 
-    if is_live_mode && settings.archive_matches_enabled {
-        if let Some(rec) = unsaved_archive_backups
-            .find(next)
-            .cloned()
-            .or_else(|| find_archived_match(archive_dir, next))
-        {
-            tracker.restore_from_record(&rec);
-            tracker.pre_bind_started_unix = rec.pre_bind_started_unix;
-            if pending_session.is_none() && !unsaved_archive_backups.memory_only {
-                let _ = save_session_state(base_dir, tracker);
-            }
-            logger.line(&format!(
-                "MATCH_SWITCHED_EXISTING prev={prev} next={next} events={}",
-                tracker.events.len()
-            ));
-            return (true, toast);
-        }
-    }
+    let resumed = is_live_mode && settings.archive_matches_enabled
+        && restore_live_archive(tracker, archive_dir, unsaved_archive_backups, next);
     if is_live_mode && pending_session.is_none() && !unsaved_archive_backups.memory_only {
         let _ = save_session_state(base_dir, tracker);
     }
-    logger.line(&format!("MATCH_SWITCHED_NEW prev={prev} next={next}"));
+    if resumed {
+        logger.line(&format!(
+            "MATCH_SWITCHED_EXISTING prev={prev} next={next} events={}",
+            tracker.events.len()
+        ));
+    } else {
+        logger.line(&format!("MATCH_SWITCHED_NEW prev={prev} next={next}"));
+    }
     (true, toast)
 }
 
@@ -2068,7 +2439,7 @@ fn process_live_capture_step(
                     return (changed, toast);
                 }
                 let pt0 = Instant::now();
-                let rows = parser.parse_frame(&frame, icons, ocr, Some(logger));
+                let rows = parser.parse_frame(&frame, icons, ocr, Some(logger), now_ms);
                 if check_ppocr_runtime_error(ocr, parser, logger) {
                     changed = true;
                 }
@@ -2143,6 +2514,7 @@ fn worker_loop(
     mut settings: AppSettings,
     preview_png: Arc<Mutex<Option<Vec<u8>>>>,
     hotkeys: Arc<HotkeyManager>,
+    analytics_gen: Arc<AtomicU64>,
     cmd_rx: Receiver<WorkerCmd>,
     proxy: EventLoopProxy<UserEvent>,
     shutdown_done: Arc<(Mutex<bool>, Condvar)>,
@@ -2292,26 +2664,18 @@ fn worker_loop(
     tracker.set_knock_timeout_secs(settings.knock_timeout_secs);
     tracker.set_manual_nicknames(&settings.manual_nicknames());
 
-    // Load crash-recovery session state (ready to seamlessly restore if we return to the same Match ID!)
-    let mut pending_session = load_session_state(&base_dir)
-        .filter(|s| s.match_id.is_some() && (!s.events.is_empty() || s.unbound.is_some()));
-    // A bound nested session contains the match captured while waiting for manual confirmation.
-    if pending_session.as_ref().and_then(|s| s.unbound.as_ref()).is_some_and(|s| s.match_id.is_some()) {
-        let session = pending_session.take().unwrap();
-        tracker.restore_from_session(&session);
-    }
-    if let Some(s) = pending_session.as_mut() {
-        if let Some(unbound) = s.unbound.take().filter(|u| !u.events.is_empty()) {
-            tracker.restore_from_session(&unbound);
-        }
-        logger.line(&format!(
-            "SESSION_RECOVERY_READY match_id={:?} events={}",
-            s.match_id,
-            s.events.len()
-        ));
-    }
-    let mut manually_reset_match_id: Option<String> = None;
+    // Load crash-recovery session state (preserving fresh unbound events while archiving stale ones separately!)
     let mut unsaved_archive_backups = ArchiveBackups::default();
+    let mut pending_session = restore_startup_session(
+        &base_dir,
+        &archive_dir,
+        &settings,
+        &mut tracker,
+        &mut unsaved_archive_backups,
+        &mut logger,
+        now_unix_secs(),
+    );
+    let mut manually_reset_match_id: Option<String> = None;
     flush_archive_backups(&base_dir, &archive_dir, &mut unsaved_archive_backups, &mut logger);
     let mut live_tracker = None;
     let mut last_archive_err_toast: Option<Instant> = None;
@@ -2354,9 +2718,96 @@ fn worker_loop(
     let mut frames_since_stats = 0u64;
     let mut parse_us_since_stats = 0u64;
     let mut queued_cmds: Vec<WorkerCmd> = Vec::new();
-    let mut lists = nicknames::Lists::default();
+    let mut lists = Arc::new(nicknames::Lists::default());
     let mut list_stamp = None;
+    let mut auto_reload_retries = 0u8;
     let mut list_check = Instant::now();
+
+    struct AnalyticsJob {
+        gen: u64,
+        archive_dir: PathBuf,
+        period_days: u32,
+        team_size_filter: usize,
+        lists: Arc<nicknames::Lists>,
+    }
+    struct AnalyticsQueue {
+        pending: Option<AnalyticsJob>,
+        shutdown: bool,
+    }
+    struct AnalyticsGuard(Arc<(Mutex<AnalyticsQueue>, Condvar)>);
+    impl Drop for AnalyticsGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            if let Ok(mut q) = lock.lock() {
+                q.shutdown = true;
+                cvar.notify_all();
+            }
+        }
+    }
+    let analytics_queue = Arc::new((
+        Mutex::new(AnalyticsQueue {
+            pending: None,
+            shutdown: false,
+        }),
+        Condvar::new(),
+    ));
+    let _analytics_guard = AnalyticsGuard(Arc::clone(&analytics_queue));
+    {
+        let queue_bg = Arc::clone(&analytics_queue);
+        let proxy_bg = proxy.clone();
+        let gen_bg = Arc::clone(&analytics_gen);
+        let _ = thread::Builder::new()
+            .name("analytics".into())
+            .spawn(move || loop {
+                let job = {
+                    let (lock, cvar) = &*queue_bg;
+                    let Ok(mut q) = lock.lock() else { return };
+                    loop {
+                        if let Some(j) = q.pending.take() {
+                            break j;
+                        }
+                        if q.shutdown {
+                            return;
+                        }
+                        q = match cvar.wait(q) {
+                            Ok(g) => g,
+                            Err(_) => return,
+                        };
+                    }
+                };
+                if gen_bg.load(Ordering::SeqCst) != job.gen {
+                    continue;
+                }
+                let report = analytics_with_names(
+                    &job.archive_dir,
+                    job.period_days,
+                    job.team_size_filter,
+                    &job.lists,
+                );
+                if gen_bg.load(Ordering::SeqCst) == job.gen {
+                    let _ = proxy_bg.send_event(UserEvent::Analytics(job.gen, Box::new(report)));
+                }
+            });
+    }
+
+    let spawn_analytics = |archive_dir: &Path,
+                           period_days: u32,
+                           team_size_filter: usize,
+                           lists: &Arc<nicknames::Lists>,
+                           analytics_gen: &Arc<AtomicU64>| {
+        let my_gen = analytics_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let (lock, cvar) = &*analytics_queue;
+        if let Ok(mut q) = lock.lock() {
+            q.pending = Some(AnalyticsJob {
+                gen: my_gen,
+                archive_dir: archive_dir.to_path_buf(),
+                period_days,
+                team_size_filter,
+                lists: Arc::clone(lists),
+            });
+            cvar.notify_one();
+        }
+    };
 
     loop {
         let loop_start = Instant::now();
@@ -2436,31 +2887,75 @@ fn worker_loop(
                         };
                         let _ = proxy.send_event(UserEvent::Tools(reply));
                     }
-                    list_stamp = Some(nicknames::stamp(&base_dir));
-                    match nicknames::Lists::load(&base_dir) {
+                    let stamp_before = nicknames::stamp(&base_dir);
+                    match nicknames::Lists::load_with_prev(&base_dir, Some(&lists)) {
                         Ok(new) => {
-                            lists = new;
+                            let transient = new.has_transient_auto_error();
+                            lists = Arc::new(new);
                             let _ = proxy.send_event(UserEvent::Tools(lists.info()));
                             force_push = true;
+                            if !transient || auto_reload_retries >= 5 {
+                                list_stamp = Some(stamp_before);
+                                auto_reload_retries = 0;
+                            } else {
+                                auto_reload_retries = auto_reload_retries.saturating_add(1);
+                            }
                         }
-                        Err(_) => { let _ = proxy.send_event(UserEvent::Tools(json!({"kind":"listError"}))); }
+                        Err(_) => {
+                            let _ = proxy.send_event(UserEvent::Tools(json!({"kind":"listError"})));
+                        }
                     }
                 }
                 WorkerCmd::ClearFeed => { tracker.clear_feed(); force_push = true; }
-                WorkerCmd::Reset => {
+                WorkerCmd::Reset | WorkerCmd::FinishLobbyMatch => {
+                    let is_lobby_finish = matches!(cmd, WorkerCmd::FinishLobbyMatch);
                     if mode == "video" {
-                        // Video-mode reset must NOT erase the saved live session_state.json or pending recovery!
-                        tracker.reset();
-                        tracker.use_absolute_ts = true;
-                        parser.clear_cache();
-                        last_video_hud_probe_sec = None;
-                        last_video_mid_probe_sec = None;
-                        video_hud_probe_misses = 0;
-                        video_mid_probe_misses = 0;
-                        last_video_alive_sec = None;
-                        logger.line("VIDEO_MATCH_RESET by user");
-                        let _ = proxy.send_event(UserEvent::Toast(ToastNotice::ok("match_reset")));
-                        force_push = true;
+                        if is_lobby_finish {
+                            match finish_video_lobby_match(
+                                &archive_dir,
+                                &settings,
+                                &mut tracker,
+                                &mut parser,
+                                video_clock_ms,
+                                &mut logger,
+                            ) {
+                                Ok(saved) => {
+                                    last_video_hud_probe_sec = None;
+                                    last_video_mid_probe_sec = None;
+                                    video_hud_probe_misses = 0;
+                                    video_mid_probe_misses = 0;
+                                    last_video_alive_sec = None;
+                                    let _ = proxy.send_event(UserEvent::Toast(ToastNotice::ok(
+                                        if saved.is_some() {
+                                            "match_saved"
+                                        } else {
+                                            "match_reset"
+                                        },
+                                    )));
+                                }
+                                Err(e) => {
+                                    logger.line(&format!("VIDEO_ARCHIVE_SAVE_ERR_LOBBY {e}"));
+                                    let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
+                                        "archive_error",
+                                        e,
+                                    )));
+                                }
+                            }
+                            force_push = true;
+                        } else {
+                            // Video-mode reset must NOT erase the saved live session_state.json or pending recovery!
+                            tracker.reset();
+                            tracker.use_absolute_ts = true;
+                            parser.clear_cache();
+                            last_video_hud_probe_sec = None;
+                            last_video_mid_probe_sec = None;
+                            video_hud_probe_misses = 0;
+                            video_mid_probe_misses = 0;
+                            last_video_alive_sec = None;
+                            logger.line("VIDEO_MATCH_RESET by user");
+                            let _ = proxy.send_event(UserEvent::Toast(ToastNotice::ok("match_reset")));
+                            force_push = true;
+                        }
                     } else {
                         flush_archive_backups(&base_dir, &archive_dir, &mut unsaved_archive_backups, &mut logger);
                         if settings.archive_matches_enabled {
@@ -2707,6 +3202,9 @@ fn worker_loop(
                     if tracker.events.is_empty() {
                         let _ = proxy.send_event(UserEvent::Toast(ToastNotice::warn("match_empty")));
                     } else {
+                        if mode == "video" {
+                            tracker.started_at_unix.get_or_insert_with(now_unix_secs);
+                        }
                         let ts = if mode == "video" {
                             video_clock_ms
                         } else {
@@ -2732,8 +3230,7 @@ fn worker_loop(
                         }
                     }
                     if !shutting_down {
-                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                        spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
                 }
                 WorkerCmd::LoadAnalytics {
@@ -2762,14 +3259,19 @@ fn worker_loop(
                         }
                     }
                     if !shutting_down {
-                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                        spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
                 }
                 WorkerCmd::GetMatchDetail { date, match_id } => {
                     let mut rec = load_match_detail(&archive_dir, &date, &match_id);
                     if let Some(record) = &mut rec {
-                        lists.apply(&mut record.teams, &mut record.events, &mut record.own_roster, None);
+                        lists.apply_with_my_nick(
+                            &mut record.teams,
+                            &mut record.events,
+                            &mut record.own_roster,
+                            None,
+                            record.my_nick.as_mut(),
+                        );
                     }
                     let _ = proxy.send_event(UserEvent::MatchDetail(Box::new(rec)));
                 }
@@ -2788,8 +3290,7 @@ fn worker_loop(
                         )));
                     }
                     if !shutting_down {
-                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                        spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
                 }
                 WorkerCmd::DeleteMatchRecord {
@@ -2798,60 +3299,75 @@ fn worker_loop(
                     period_days,
                     team_size_filter,
                 } => {
-                    let result = (|| -> Result<(), String> {
-                        unsaved_archive_backups.load(&base_dir)?;
-                        let remaining: Vec<_> = unsaved_archive_backups.records.iter()
-                            .filter(|rec| rec.date != date || rec.match_id != match_id).cloned().collect();
-                        if remaining.len() != unsaved_archive_backups.records.len() {
-                            save_archive_backups(&base_dir, &remaining)?;
-                            unsaved_archive_backups.records = remaining;
-                            unsaved_archive_backups.memory_only = false;
-                        }
-                        delete_match_record(&base_dir.join("pending_matches"), &date, &match_id)?;
-                        delete_match_record(&archive_dir, &date, &match_id)?;
-                        if pending_session.as_ref().is_some_and(|s| s.date == date
-                            && s.archive_key.as_ref().or(s.match_id.as_ref()) == Some(&match_id)) {
-                            let live = live_tracker.as_ref().unwrap_or(&tracker);
-                            if live.events.is_empty() {
-                                clear_session_state(&base_dir);
-                            } else {
-                                save_session_state(&base_dir, live)?;
-                            }
-                            pending_session = None;
-                        }
-                        Ok(())
-                    })();
+                    let result = delete_archived_match_everywhere(
+                        &base_dir,
+                        &archive_dir,
+                        &mut unsaved_archive_backups,
+                        &mut pending_session,
+                        live_tracker.as_ref().unwrap_or(&tracker),
+                        &date,
+                        &match_id,
+                    );
                     if let Err(e) = result {
                         logger.line(&format!("DELETE_MATCH_ERR id={match_id} err={e}"));
                         let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error("archive_error", e)));
                     } else {
                         let live = live_tracker.as_mut().unwrap_or(&mut tracker);
                         if live_tracker_matches_archive(live, &date, &match_id) {
-                            if let Some(id) = live.current_match_id.clone() {
-                                manually_reset_match_id = Some(id);
-                            }
-                            live.reset();
-                            if mode != "video" {
-                                parser.clear_cache();
-                                last_live_hud_scan = None;
-                                last_match_id_scan = None;
-                                force_push = true;
-                            }
-                            session_dirty = false;
-                            archive_dirty = false;
-                            if !unsaved_archive_backups.memory_only {
-                                if let Some(pending) = pending_session.as_ref() {
-                                    let _ = save_recovery_state(&base_dir, live, Some(pending));
-                                } else {
-                                    clear_session_state(&base_dir);
+                            if let Some(next) = live.proposed_match.take() {
+                                manually_reset_match_id = None;
+                                *live = *next;
+                                if settings.archive_matches_enabled {
+                                    if let Some(next_id) = live.current_match_id.clone() {
+                                        restore_live_archive(
+                                            live,
+                                            &archive_dir,
+                                            &unsaved_archive_backups,
+                                            &next_id,
+                                        );
+                                    }
                                 }
+                                if mode != "video" {
+                                    parser.clear_cache();
+                                    last_live_hud_scan = None;
+                                    last_match_id_scan = None;
+                                    force_push = true;
+                                }
+                                session_dirty = true;
+                                archive_dirty = !live.events.is_empty();
+                                if !unsaved_archive_backups.memory_only {
+                                    let _ = save_recovery_state(&base_dir, live, pending_session.as_ref());
+                                }
+                                logger.line(&format!(
+                                    "MATCH_DELETED_ACTIVE_PROMOTED_PROPOSED id={match_id} next={:?}",
+                                    live.current_match_id
+                                ));
+                            } else {
+                                if let Some(id) = live.current_match_id.clone() {
+                                    manually_reset_match_id = Some(id);
+                                }
+                                live.reset();
+                                if mode != "video" {
+                                    parser.clear_cache();
+                                    last_live_hud_scan = None;
+                                    last_match_id_scan = None;
+                                    force_push = true;
+                                }
+                                session_dirty = false;
+                                archive_dirty = false;
+                                if !unsaved_archive_backups.memory_only {
+                                    if let Some(pending) = pending_session.as_ref() {
+                                        let _ = save_recovery_state(&base_dir, live, Some(pending));
+                                    } else {
+                                        clear_session_state(&base_dir);
+                                    }
+                                }
+                                logger.line(&format!("MATCH_DELETED_ACTIVE_CLEARED id={match_id}"));
                             }
-                            logger.line(&format!("MATCH_DELETED_ACTIVE_CLEARED id={match_id}"));
                         }
                     }
                     if !shutting_down {
-                        let report = analytics_with_names(&archive_dir, period_days, team_size_filter, &lists);
-                        let _ = proxy.send_event(UserEvent::Analytics(Box::new(report)));
+                        spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
                 }
                 WorkerCmd::CaptureRoiPreview => match capturer.capture_preview_png() {
@@ -2963,10 +3479,17 @@ fn worker_loop(
                             None,
                             &mut logger,
                         );
-                        session_dirty = true;
-                        archive_dirty = !tracker.events.is_empty();
-                        last_live_hud_scan = None;
-                        last_match_id_scan = None;
+                        if is_live {
+                            session_dirty = true;
+                            archive_dirty = !tracker.events.is_empty();
+                            last_live_hud_scan = None;
+                            last_match_id_scan = None;
+                        } else {
+                            last_video_hud_probe_sec = None;
+                            last_video_mid_probe_sec = None;
+                            video_hud_probe_misses = 0;
+                            video_mid_probe_misses = 0;
+                        }
                         if let Some(t) = toast {
                             let _ = proxy.send_event(UserEvent::Toast(t));
                         } else {
@@ -2979,8 +3502,10 @@ fn worker_loop(
                 WorkerCmd::DismissDetectedNewMatch(id) => {
                     if tracker.proposed_id() == Some(id.as_str()) {
                         tracker.keep_current_match();
-                        session_dirty = true;
-                        archive_dirty = true;
+                        if mode != "video" {
+                            session_dirty = true;
+                            archive_dirty = true;
+                        }
                         tracker.dismissed_new_match_id = Some(id.clone());
                         logger.line(&format!("MATCH_NEW_ID_DISMISSED id={id}"));
                         force_push = true;
@@ -3190,6 +3715,7 @@ fn worker_loop(
                 WorkerCmd::MonitorTogglePause => {
                     if mode == "monitor" {
                         monitor_paused = !monitor_paused;
+                        parser.clear_cache();
                         logger.line(&format!("MONITOR_PAUSED={monitor_paused}"));
                         force_push = true;
                     }
@@ -3197,6 +3723,7 @@ fn worker_loop(
                 WorkerCmd::ToggleActivePause => {
                     if mode == "monitor" {
                         monitor_paused = !monitor_paused;
+                        parser.clear_cache();
                         logger.line(&format!("MONITOR_PAUSED={monitor_paused}"));
                         force_push = true;
                     } else if mode == "video" && video.is_some() {
@@ -3316,6 +3843,8 @@ fn worker_loop(
                                 if let Some(mid_f) = probe_video_match_id(vp, cur_sec) {
                                     if let Some(wm) = parse_bottom_right_match_id(&mid_f, &ocr) {
                                         video_mid_probe_misses = 0;
+                                        let prev_active_id =
+                                            tracker.capture_match().current_match_id.clone();
                                         let (wm_changed, wm_toast) = handle_match_watermark(
                                             &mut tracker,
                                             &mut parser,
@@ -3330,6 +3859,12 @@ fn worker_loop(
                                             wm,
                                             &mut logger,
                                         );
+                                        if tracker.capture_match().current_match_id
+                                            != prev_active_id
+                                        {
+                                            last_video_hud_probe_sec = None;
+                                            video_hud_probe_misses = 0;
+                                        }
                                         if wm_changed {
                                             changed = true;
                                         }
@@ -3422,7 +3957,7 @@ fn worker_loop(
 
                         if !active_tracker.in_lobby() {
                             let pt0 = Instant::now();
-                            let rows = parser.parse_frame(&frame, &icons, &ocr, Some(&mut logger));
+                            let rows = parser.parse_frame(&frame, &icons, &ocr, Some(&mut logger), ts_ms);
                             if check_ppocr_runtime_error(&ocr, &mut parser, &mut logger) {
                                 force_push = true;
                             }
@@ -3648,7 +4183,13 @@ fn worker_loop(
                 logical_now_ms,
             );
             snap.ppocr_active = ocr.ppocr_active();
-            lists.apply(&mut snap.teams, &mut snap.events, &mut snap.own_roster, snap.feed_teams.as_deref_mut());
+            lists.apply_with_my_nick(
+                &mut snap.teams,
+                &mut snap.events,
+                &mut snap.own_roster,
+                snap.feed_teams.as_deref_mut(),
+                snap.my_nick.as_mut(),
+            );
             let _ = proxy.send_event(UserEvent::Snapshot(Box::new(snap)));
         }
 
@@ -3682,6 +4223,7 @@ fn worker_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::match_store::find_archived_match;
     use crate::icons::StatusKind;
     use crate::parser::{MatchWatermark, ParsedRow};
 
@@ -4455,6 +4997,553 @@ mod tests {
         let archived_a = find_archived_match(&archive_dir, "aaa111").expect("Match A must be archived");
         assert_eq!(archived_a.events.len(), 1);
         assert_eq!(archived_a.events[0].victim_name, "VictimA");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_watermark_does_not_wipe_live_pending_session_or_manual_reset_guard() {
+        let root = std::env::temp_dir().join(format!(
+            "pubg_matchlog_vod_live_guard_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let archive_dir = root.join("matches");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let settings = AppSettings::default();
+        let mut logger = DebugLogger::new(&root, false, false);
+        let mut parser = FrameParser::new();
+        let mut unsaved_backup = ArchiveBackups::default();
+
+        // Live crashed session pending recovery + live manual-reset guard
+        let mut live_t = MatchTracker::new(2);
+        live_t.current_match_id = Some("aaa111".into());
+        live_t.started_at_unix = Some(1_700_000_000);
+        let mut pending_session = Some(crate::match_store::SessionState::from_tracker(&live_t));
+        let mut manually_reset_match_id = Some("aaa111".to_string());
+
+        // Now open a VOD and bind VOD match ID "vod999" (is_live_mode = false)
+        let mut vod_t = MatchTracker::new(2);
+        let wm_vod = crate::parser::MatchWatermark {
+            player_nick: Some("VodStreamer".into()),
+            game_version: "39.1".into(),
+            match_id: "vod999".into(),
+        };
+        for ts in [0, 1000] {
+            handle_match_watermark(
+                &mut vod_t,
+                &mut parser,
+                &settings,
+                &root,
+                &archive_dir,
+                &mut pending_session,
+                &mut manually_reset_match_id,
+                &mut unsaved_backup,
+                false,
+                ts,
+                wm_vod.clone(),
+                &mut logger,
+            );
+        }
+        assert_eq!(vod_t.current_match_id.as_deref(), Some("vod999"));
+        assert!(
+            pending_session.as_ref().and_then(|s| s.match_id.as_deref()) == Some("aaa111"),
+            "VOD playback must preserve live pending_session"
+        );
+        assert_eq!(
+            manually_reset_match_id.as_deref(),
+            Some("aaa111"),
+            "VOD playback must preserve live manually_reset_match_id"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reused_match_id_keeps_live_and_old_events_separate_on_disk() {
+        let root = std::env::temp_dir().join(format!("match_id_reuse_{}", std::process::id()));
+        let archive = root.join("matches");
+        let mut logger = DebugLogger::new(&root, false, false);
+        let now = now_unix_secs();
+        let mut old = MatchTracker::new(2);
+        old.current_match_id = Some("abc123".into());
+        let old_start = now - 7 * 86400;
+        let early = make_row(9, "EarlyFox", 10, "BlueFinch");
+        for at in [old_start * 1000, old_start * 1000 + 250] {
+            old.ingest_frame(std::slice::from_ref(&early), at);
+        }
+        old.started_at_unix = Some(old_start);
+        let mut rec = build_match_record(&old, old_start * 1000 + 250, None);
+        rec.duration_secs = 60;
+        rec.updated_at_unix = old_start + 60;
+        let old_path = save_existing_match_record(&archive, &rec).unwrap();
+        let old_bytes = fs::read(&old_path).unwrap();
+        let mut live = MatchTracker::new(2);
+        let mut parser = FrameParser::new();
+        let mut backups = ArchiveBackups::default();
+        let settings = AppSettings { archive_matches_enabled: true, ..Default::default() };
+        let kill = make_row(2, "NewFox", 3, "NewPlayer");
+        for at in [now * 1000, now * 1000 + 250] {
+            live.ingest_frame(std::slice::from_ref(&kill), at);
+        }
+        for at in [now * 1000 + 1000, now * 1000 + 2000] {
+            handle_match_watermark(
+                &mut live, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                &mut backups, true, at, wm("abc123"), &mut logger,
+            );
+        }
+        assert_eq!(live.current_match_id.as_deref(), Some("abc123"));
+        assert_eq!(live.events.len(), 1);
+        assert_eq!(live.events[0].victim_name, "NewPlayer");
+        let new_path = save_match_record(&archive, &live, now * 1000 + 2000).unwrap();
+        assert_ne!(old_path, new_path);
+        assert_eq!(fs::read(old_path).unwrap(), old_bytes);
+        assert_eq!(crate::match_store::load_all_matches(&archive).len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resumable_match_merges_archive_and_backup_across_midnight() {
+        let root = std::env::temp_dir().join(format!(
+            "pubg_matchlog_resumable_merge_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let archive_dir = root.join("matches");
+        fs::create_dir_all(&archive_dir).unwrap();
+
+        let make_ev = |id: u64, at_ms: u64, victim: &str| crate::tracker::MatchEvent {
+            id,
+            ts_label: "00:10".into(),
+            at_ms,
+            last_seen_ms: Some(at_ms),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.9,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(10, 2)],
+            attacker_team: Some(10),
+            attacker_name: Some("AlphaOne".into()),
+            victim_team: 20,
+            victim_name: victim.into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        };
+
+        let mut t_early = MatchTracker::new(2);
+        t_early.current_match_id = Some("abc123".into());
+        t_early.started_at_unix = Some(1_700_000_100);
+        t_early.events.push(make_ev(1, 10_000, "VictimEarly"));
+        let mut rec_early = crate::match_store::build_match_record(&t_early, 10_000, None);
+        rec_early.date = "2026-12-27".into();
+        rec_early.updated_at_unix = 1_700_000_200;
+        save_existing_match_record(&archive_dir, &rec_early).unwrap();
+
+        let mut t_late = MatchTracker::new(2);
+        t_late.current_match_id = Some("abc123".into());
+        t_late.started_at_unix = Some(1_700_000_700);
+        t_late.events.push(make_ev(1, 50_000, "VictimLate"));
+        let mut rec_late = crate::match_store::build_match_record(&t_late, 50_000, None);
+        rec_late.date = "2026-12-28".into();
+        rec_late.updated_at_unix = 1_700_000_900;
+
+        let mut backups = ArchiveBackups::default();
+        backups.insert(rec_early.clone());
+        backups.insert(rec_late.clone());
+        assert_eq!(
+            backups.records.len(),
+            1,
+            "cross-midnight backups for the same match_id within 6h must merge"
+        );
+        assert_eq!(backups.records[0].date, "2026-12-27");
+
+        let mut frag_backups = ArchiveBackups::default();
+        frag_backups.insert(rec_late);
+        let resumed = load_resumable_match(&archive_dir, &frag_backups, "abc123").unwrap();
+        let victims: Vec<&str> = resumed.events.iter().map(|e| e.victim_name.as_str()).collect();
+        assert!(victims.contains(&"VictimEarly"));
+        assert!(victims.contains(&"VictimLate"));
+
+        // ArchiveBackups::load deduplicates legacy cross-midnight entries in unsaved_archive_backup.json
+        save_archive_backups(&root, &[rec_early.clone(), frag_backups.records[0].clone()]).unwrap();
+        let mut loaded_bk = ArchiveBackups::default();
+        loaded_bk.load(&root).unwrap();
+        assert_eq!(loaded_bk.records.len(), 1);
+        assert_eq!(loaded_bk.find("abc123").unwrap().events.len(), 2);
+
+        // load_resumable_match does NOT merge unrelated matches >6h apart with a reused 6-char ID
+        let mut distant = rec_early.clone();
+        distant.date = "2026-10-01".into();
+        distant.started_at_unix = 1_696_161_600;
+        distant.updated_at_unix = 1_696_161_700;
+        distant.match_id = "dup777".into();
+        distant.events = vec![make_ev(1, 10_000, "OldMonthVictim")];
+        save_existing_match_record(&archive_dir, &distant).unwrap();
+        let mut recent_dup = distant.clone();
+        recent_dup.date = "2026-12-28".into();
+        recent_dup.started_at_unix = 1_703_775_600;
+        recent_dup.updated_at_unix = 1_703_775_700;
+        recent_dup.events = vec![make_ev(1, 20_000, "NewMonthVictim")];
+        let mut dup_bk = ArchiveBackups::default();
+        dup_bk.insert(recent_dup);
+        let picked = load_resumable_match(&archive_dir, &dup_bk, "dup777").unwrap();
+        assert_eq!(picked.date, "2026-12-28");
+        assert_eq!(picked.events.len(), 1);
+        assert_eq!(picked.events[0].victim_name, "NewMonthVictim");
+
+        // pending_session resume merges newer archived events and preserves earlier started_at_unix
+        let mut sess_t = MatchTracker::new(2);
+        sess_t.current_match_id = Some("abc123".into());
+        sess_t.started_at_unix = Some(1_700_000_050);
+        sess_t.events.push(make_ev(1, 10_000, "VictimEarly"));
+        let mut pend_sess = Some(crate::match_store::SessionState::from_tracker(&sess_t));
+        pend_sess.as_mut().unwrap().date = "2026-12-27".into();
+        let mut live_resume = MatchTracker::new(2);
+        live_resume.started_at_unix = sess_t.started_at_unix;
+        let mut parser = FrameParser::new();
+        let settings = AppSettings::default();
+        let mut logger = DebugLogger::new(&root, false, false);
+        let mut manual_guard = None;
+        let mut empty_bk = ArchiveBackups::default();
+        empty_bk.loaded = true;
+        save_existing_match_record(&archive_dir, &frag_backups.records[0]).unwrap();
+        let wm = crate::parser::MatchWatermark {
+            player_nick: None,
+            game_version: "39.1".into(),
+            match_id: "abc123".into(),
+        };
+        for ts in [0, 1000] {
+            handle_match_watermark(
+                &mut live_resume,
+                &mut parser,
+                &settings,
+                &root,
+                &archive_dir,
+                &mut pend_sess,
+                &mut manual_guard,
+                &mut empty_bk,
+                true,
+                ts,
+                wm.clone(),
+                &mut logger,
+            );
+        }
+        let resumed_vics: Vec<&str> = live_resume.events.iter().map(|e| e.victim_name.as_str()).collect();
+        assert!(resumed_vics.contains(&"VictimEarly"));
+        assert!(resumed_vics.contains(&"VictimLate"));
+        assert_eq!(live_resume.started_at_unix, Some(1_700_000_050));
+
+        // pending_session resume keeps non-zero started_at_unix when archive has legacy 0,
+        // and preserves record.pre_bind_started_unix without clobbering it with sess.started_at_unix
+        let mut legacy_zero = rec_early.clone();
+        legacy_zero.match_id = "leg000".into();
+        legacy_zero.date = "2026-12-27".into();
+        legacy_zero.started_at_unix = 0;
+        legacy_zero.pre_bind_started_unix = Some(1_700_000_333);
+        save_existing_match_record(&archive_dir, &legacy_zero).unwrap();
+        let mut sess_leg = MatchTracker::new(2);
+        sess_leg.current_match_id = Some("leg000".into());
+        sess_leg.started_at_unix = Some(1_700_000_111);
+        sess_leg.events.push(make_ev(1, 10_000, "VictimLegacy"));
+        let mut pend_leg = Some(crate::match_store::SessionState::from_tracker(&sess_leg));
+        pend_leg.as_mut().unwrap().date = "2026-12-27".into();
+        let mut live_leg = MatchTracker::new(2);
+        live_leg.started_at_unix = sess_leg.started_at_unix;
+        let wm_leg = crate::parser::MatchWatermark {
+            player_nick: None,
+            game_version: "39.1".into(),
+            match_id: "leg000".into(),
+        };
+        for ts in [0, 1000] {
+            handle_match_watermark(
+                &mut live_leg,
+                &mut parser,
+                &settings,
+                &root,
+                &archive_dir,
+                &mut pend_leg,
+                &mut manual_guard,
+                &mut empty_bk,
+                true,
+                ts,
+                wm_leg.clone(),
+                &mut logger,
+            );
+        }
+        assert_eq!(live_leg.started_at_unix, Some(1_700_000_111));
+        assert_eq!(live_leg.pre_bind_started_unix, Some(1_700_000_333));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regression_v0990_stale_unbound_lobby_video_delete_and_same_day_rebind() {
+        let root = std::env::temp_dir().join(format!(
+            "pubg_matchlog_v0990_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let archive_dir = root.join("matches");
+        fs::create_dir_all(&archive_dir).unwrap();
+        let settings = AppSettings::default();
+        let mut logger = DebugLogger::new(&root, false, false);
+        let mut parser = FrameParser::new();
+
+        let make_ev = |id: u64, at_ms: u64, victim: &str| crate::tracker::MatchEvent {
+            id,
+            ts_label: "00:10".into(),
+            at_ms,
+            last_seen_ms: Some(at_ms),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.9,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(10, 2)],
+            attacker_team: Some(10),
+            attacker_name: Some("AlphaOne".into()),
+            victim_team: 20,
+            victim_name: victim.into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        };
+
+        // 1) Stale week-old unbound session must NOT leak into a newly bound game (archived separately instead)
+        let now = now_unix_secs();
+        let week_ago = now.saturating_sub(7 * 86_400);
+        let mut old_bound = MatchTracker::new(2);
+        old_bound.current_match_id = Some("old111".into());
+        old_bound.started_at_unix = Some(week_ago);
+        old_bound.events.push(make_ev(1, 5_000, "OldBoundVictim"));
+        let mut old_sess = crate::match_store::SessionState::from_tracker(&old_bound);
+        old_sess.updated_at_unix = week_ago + 60;
+
+        let mut old_unbound = MatchTracker::new(2);
+        old_unbound.started_at_unix = Some(week_ago + 120);
+        old_unbound.events.push(make_ev(1, 5_000, "OldUnboundVictim"));
+        let mut old_unb_state = crate::match_store::SessionState::from_tracker(&old_unbound);
+        old_unb_state.updated_at_unix = week_ago + 180;
+        old_sess.unbound = Some(Box::new(old_unb_state));
+        fs::write(
+            root.join("session_state.json"),
+            serde_json::to_string_pretty(&old_sess).unwrap(),
+        )
+        .unwrap();
+
+        let mut fresh_t = MatchTracker::new(2);
+        let mut backups = ArchiveBackups::default();
+        let mut pend = restore_startup_session(
+            &root,
+            &archive_dir,
+            &settings,
+            &mut fresh_t,
+            &mut backups,
+            &mut logger,
+            now,
+        );
+        flush_archive_backups(&root, &archive_dir, &mut backups, &mut logger);
+        assert!(fresh_t.events.is_empty(), "stale week-old unbound events must not load into tracker");
+        assert!(fresh_t.started_at_unix.is_none());
+
+        fresh_t.events.push(make_ev(1, 2_000, "NewGameVictim"));
+        fresh_t.started_at_unix = Some(now);
+        let mut manual_guard = None;
+        let wm_new = crate::parser::MatchWatermark {
+            player_nick: None,
+            game_version: "39.1".into(),
+            match_id: "new222".into(),
+        };
+        for ts in [0, 1000] {
+            handle_match_watermark(
+                &mut fresh_t,
+                &mut parser,
+                &settings,
+                &root,
+                &archive_dir,
+                &mut pend,
+                &mut manual_guard,
+                &mut backups,
+                true,
+                ts,
+                wm_new.clone(),
+                &mut logger,
+            );
+        }
+        let saved_new = save_match_record(&archive_dir, &fresh_t, 5_000).unwrap();
+        let rec_new: MatchRecord =
+            serde_json::from_str(&fs::read_to_string(&saved_new).unwrap()).unwrap();
+        assert_eq!(rec_new.events.len(), 1);
+        assert_eq!(rec_new.events[0].victim_name, "NewGameVictim");
+        assert_eq!(rec_new.date, unix_to_local_ymd(now));
+        assert!(rec_new.duration_secs < 60, "duration must not inherit week-old start");
+        let all_after_stale = crate::match_store::load_all_matches(&archive_dir);
+        assert!(
+            all_after_stale
+                .iter()
+                .any(|m| m.events.iter().any(|e| e.victim_name == "OldUnboundVictim")),
+            "stale unbound events must be archived separately"
+        );
+
+        // Fresh (<6h) unbound events STILL restore into tracker across a quick restart
+        let mut recent_unb = old_sess.clone();
+        recent_unb.started_at_unix = now.saturating_sub(600);
+        recent_unb.updated_at_unix = now.saturating_sub(300);
+        let mut recent_child = crate::match_store::SessionState::from_tracker(&old_unbound);
+        recent_child.started_at_unix = now.saturating_sub(120);
+        recent_child.updated_at_unix = now.saturating_sub(60);
+        recent_unb.unbound = Some(Box::new(recent_child));
+        fs::write(
+            root.join("session_state.json"),
+            serde_json::to_string_pretty(&recent_unb).unwrap(),
+        )
+        .unwrap();
+        let mut quick_t = MatchTracker::new(2);
+        let _ = restore_startup_session(
+            &root,
+            &archive_dir,
+            &settings,
+            &mut quick_t,
+            &mut backups,
+            &mut logger,
+            now,
+        );
+        assert_eq!(quick_t.events.len(), 1, "fresh unbound events must still restore");
+
+        // 2) Lobby finish in video mode saves review (without overwriting live match) and keeps events on error
+        let mut vod_t = MatchTracker::new(2);
+        vod_t.use_absolute_ts = true;
+        vod_t.current_match_id = Some("new222".into());
+        vod_t.started_at_unix = Some(now);
+        vod_t.events.push(make_ev(1, 10_000, "VodLobbyVictim"));
+        // Error path: pass a file path as archive_dir so save fails -> events MUST stay intact
+        let bad_dir = root.join("not_a_dir");
+        fs::write(&bad_dir, "blocker").unwrap();
+        assert!(
+            finish_video_lobby_match(&bad_dir, &settings, &mut vod_t, &mut parser, 25_000, &mut logger)
+                .is_err()
+        );
+        assert_eq!(vod_t.events.len(), 1, "failed video lobby save must preserve events");
+        // Success path: archives separately from live `new222.json` and clears tracker
+        let vod_saved = finish_video_lobby_match(
+            &archive_dir,
+            &settings,
+            &mut vod_t,
+            &mut parser,
+            25_000,
+            &mut logger,
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(vod_saved, saved_new);
+        assert!(vod_t.events.is_empty());
+        let live_intact: MatchRecord =
+            serde_json::from_str(&fs::read_to_string(&saved_new).unwrap()).unwrap();
+        assert_eq!(live_intact.events[0].victim_name, "NewGameVictim");
+
+        // 3) Same-day reused Match ID (8h apart) re-bound 2m later resumes Game 2 instead of creating Game 3
+        let mut day_base = 1_700_006_400u64;
+        while unix_to_local_ymd(day_base) != unix_to_local_ymd(day_base + 8 * 3600) {
+            day_base += 4 * 3600;
+        }
+        {
+            let mut g1 = MatchTracker::new(2);
+            g1.current_match_id = Some("sam888".into());
+            g1.started_at_unix = Some(day_base);
+            g1.events.push(make_ev(1, 5_000, "Game1Victim"));
+            save_match_record(&archive_dir, &g1, 5_000).unwrap();
+
+            let mut g2 = MatchTracker::new(2);
+            g2.started_at_unix = Some(day_base + 8 * 3600);
+            let mut empty_bk = ArchiveBackups::default();
+            empty_bk.loaded = true;
+            assert!(!restore_live_archive(&mut g2, &archive_dir, &empty_bk, "sam888"));
+            assert!(g2.archive_key.as_deref().is_some_and(|k| k.starts_with("sam888_d")));
+            g2.current_match_id = Some("sam888".into());
+            g2.events.push(make_ev(1, 5_000, "Game2Victim1"));
+            save_match_record(&archive_dir, &g2, 5_000).unwrap();
+
+            let mut g2_rebind = MatchTracker::new(2);
+            g2_rebind.started_at_unix = Some(day_base + 8 * 3600 + 120);
+            assert!(
+                restore_live_archive(&mut g2_rebind, &archive_dir, &empty_bk, "sam888"),
+                "re-binding Game 2 after 2 minutes must resume Game 2's `_d*` file"
+            );
+            assert_eq!(g2_rebind.current_match_id.as_deref(), Some("sam888"));
+            assert_eq!(g2_rebind.archive_key, g2.archive_key);
+            g2_rebind.events.push(make_ev(2, 15_000, "Game2Victim2"));
+            save_match_record(&archive_dir, &g2_rebind, 15_000).unwrap();
+
+            let sam_matches: Vec<_> = crate::match_store::load_all_matches(&archive_dir)
+                .into_iter()
+                .filter(|m| m.match_id.starts_with("sam888"))
+                .collect();
+            assert_eq!(sam_matches.len(), 2, "must have exactly 2 matches, never a 3rd");
+            let counts: Vec<usize> = sam_matches.iter().map(|m| m.events.len()).collect();
+            assert_eq!(counts, vec![1, 2]);
+        }
+
+        // 4) Deleting a merged cross-midnight match purges BOTH disk fragments AND queued backups
+        let mut dm1 = MatchTracker::new(2);
+        dm1.current_match_id = Some("xdel77".into());
+        dm1.started_at_unix = Some(1_700_086_100);
+        dm1.events.push(make_ev(1, 5_000, "CrossEarly"));
+        let mut r_dm1 = build_match_record(&dm1, 5_000, None);
+        r_dm1.date = "2026-12-27".into();
+        r_dm1.updated_at_unix = 1_700_086_200;
+        let mut r_dm2 = r_dm1.clone();
+        r_dm2.date = "2026-12-28".into();
+        r_dm2.started_at_unix = 1_700_086_700;
+        r_dm2.updated_at_unix = 1_700_086_900;
+        r_dm2.events = vec![make_ev(2, 15_000, "CrossLate")];
+        fs::create_dir_all(archive_dir.join("2026-12-27")).unwrap();
+        fs::create_dir_all(archive_dir.join("2026-12-28")).unwrap();
+        fs::write(
+            archive_dir.join("2026-12-27").join("xdel77.json"),
+            serde_json::to_string_pretty(&r_dm1).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            archive_dir.join("2026-12-28").join("xdel77.json"),
+            serde_json::to_string_pretty(&r_dm2).unwrap(),
+        )
+        .unwrap();
+        let mut del_bk = ArchiveBackups::default();
+        del_bk.loaded = true;
+        del_bk.records.push(r_dm2);
+        let mut no_pend = None;
+        delete_archived_match_everywhere(
+            &root,
+            &archive_dir,
+            &mut del_bk,
+            &mut no_pend,
+            &fresh_t,
+            "2026-12-27",
+            "xdel77",
+        )
+        .unwrap();
+        assert!(del_bk.records.is_empty(), "post-midnight backup must be purged too");
+        assert!(
+            crate::match_store::load_all_matches(&archive_dir)
+                .iter()
+                .all(|m| m.match_id != "xdel77"),
+            "deleted merged match must not reappear"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

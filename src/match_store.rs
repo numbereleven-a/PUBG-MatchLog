@@ -17,6 +17,10 @@ use crate::tracker::{
 
 const SCHEMA_VERSION: u32 = 1;
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -66,6 +70,8 @@ pub struct MatchRecord {
     pub outcome: String,
     #[serde(default)]
     pub outcome_manual: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_video: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud_alive: Option<u8>,
     pub min_hud_alive: Option<u8>,
@@ -217,6 +223,74 @@ pub fn unix_to_ymd(secs: u64) -> String {
 pub fn unix_to_local_ymd(secs: u64) -> String {
     let st = unix_to_local_systemtime(secs);
     format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay)
+}
+
+fn max_days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Shifts a civil `YYYY-MM-DD` date by `delta_days` without relying on local timezone/DST offsets.
+fn shift_civil_ymd(ymd: &str, delta_days: i64) -> Option<String> {
+    let mut parts = ymd.split('-');
+    let ys = parts.next()?;
+    let ms = parts.next()?;
+    let ds = parts.next()?;
+    if parts.next().is_some()
+        || ys.len() != 4
+        || ms.len() != 2
+        || ds.len() != 2
+        || !ys.bytes().all(|b| b.is_ascii_digit())
+        || !ms.bytes().all(|b| b.is_ascii_digit())
+        || !ds.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let y: i64 = ys.parse().ok()?;
+    let m: u32 = ms.parse().ok()?;
+    let d: u32 = ds.parse().ok()?;
+    if !(1601..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || d == 0
+        || d > max_days_in_month(y, m)
+    {
+        return None;
+    }
+    let y_adj = y - i64::from(m <= 2);
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = (y_adj - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (d as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = (era * 146_097 + (doe as i64) - 719_468).checked_add(delta_days)?;
+
+    let z = days.checked_add(719_468)?;
+    if z < 0 {
+        return None;
+    }
+    let era2 = z / 146_097;
+    let doe2 = (z - era2 * 146_097) as u64;
+    let yoe2 = (doe2 - doe2 / 1460 + doe2 / 36524 - doe2 / 146_096) / 365;
+    let y2 = yoe2 as i64 + era2 * 400;
+    let doy2 = doe2 - (365 * yoe2 + yoe2 / 4 - yoe2 / 100);
+    let mp2 = (5 * doy2 + 2) / 153;
+    let d2 = doy2 - (153 * mp2 + 2) / 5 + 1;
+    let m2 = if mp2 < 10 { mp2 + 3 } else { mp2 - 9 };
+    let year2 = y2 + i64::from(m2 <= 2);
+    if !(1601..=9999).contains(&year2) {
+        return None;
+    }
+    Some(format!("{year2:04}-{m2:02}-{d2:02}"))
 }
 
 /// Converts UNIX timestamp (seconds) to local PC HHMMSS (respecting Windows timezone & DST).
@@ -392,7 +466,14 @@ fn existing_match_record_path(archive_dir: &Path, date: &str, match_id: &str) ->
     }
     let flat = archive_dir.join(format!("{safe_id}.json"));
     if flat.is_file() {
-        return Some(flat);
+        let flat_matches_date = safe_date.len() != 10
+            || fs::read_to_string(&flat)
+                .ok()
+                .and_then(|raw| parse_record(&raw).ok())
+                .is_some_and(|rec| rec.date == safe_date);
+        if flat_matches_date {
+            return Some(flat);
+        }
     }
     if safe_date.len() == 10 {
         Some(archive_dir.join(safe_date).join(format!("{safe_id}.json")))
@@ -460,7 +541,7 @@ impl MatchRecord {
 
 pub fn build_match_record(
     tracker: &MatchTracker,
-    _logical_now_ms: u64,
+    logical_now_ms: u64,
     existing_manual_outcome: Option<&str>,
 ) -> MatchRecord {
     let now = now_unix_secs();
@@ -480,9 +561,21 @@ pub fn build_match_record(
         (infer_outcome(&teams, tracker.min_hud_alive, tracker.hud_alive), false)
     };
 
-    let duration_secs = if let (Some(first), Some(last)) =
-        (tracker.events.first(), tracker.events.last())
-    {
+    let duration_secs = if tracker.use_absolute_ts {
+        let end_ms = tracker
+            .events
+            .last()
+            .map(|e| e.at_ms.max(logical_now_ms))
+            .unwrap_or(logical_now_ms);
+        let first_ev_ms = tracker.events.first().map(|e| e.at_ms);
+        let origin_ms = match (tracker.match_start_ms(), first_ev_ms) {
+            (Some(s), Some(f)) => s.min(f),
+            (Some(s), None) => s,
+            (None, Some(f)) => f,
+            (None, None) => end_ms,
+        };
+        end_ms.saturating_sub(origin_ms) / 1000
+    } else if let (Some(first), Some(last)) = (tracker.events.first(), tracker.events.last()) {
         (last.at_ms.saturating_sub(first.at_ms) / 1000).max(now.saturating_sub(started))
     } else {
         now.saturating_sub(started)
@@ -504,6 +597,7 @@ pub fn build_match_record(
         squad_slots: Some(tracker.detected_squad_slots().clone()),
         outcome,
         outcome_manual,
+        from_video: tracker.use_absolute_ts,
         hud_alive: tracker.hud_alive,
         min_hud_alive: tracker.min_hud_alive,
         max_hud_alive: tracker.max_hud_alive,
@@ -563,6 +657,20 @@ pub fn match_record_path(archive_dir: &Path, date: &str, match_id: &str) -> Path
     archive_dir.join(folder).join(format!("{safe_id}.json"))
 }
 
+fn suffixed_archive_key(base_id: &str, tag: char, started_unix: u64) -> String {
+    // Leave room for the time and a numeric suffix in the 32-character filename limit.
+    let clean_base: String = sanitize_id_for_filename(base_id).chars().take(18).collect();
+    format!("{clean_base}_{tag}{}", unix_to_local_hhmmss(started_unix))
+}
+
+fn dated_archive_key(base_id: &str, started_unix: u64) -> String {
+    suffixed_archive_key(base_id, 'd', started_unix)
+}
+
+fn video_archive_key(base_id: &str, started_unix: u64) -> String {
+    suffixed_archive_key(base_id, 'v', started_unix)
+}
+
 /// Generates a unique archive key after a manual reset while the same on-screen Match ID is still visible,
 /// so post-reset events never overwrite the previously archived `<id>.json` history!
 pub fn unique_post_reset_archive_key(
@@ -572,9 +680,28 @@ pub fn unique_post_reset_archive_key(
     started_unix: u64,
     queued: &[MatchRecord],
 ) -> String {
-    // Cap base to 18 chars so `<base>_r<hhmmss>_<suffix>` always fits inside the 32-char filename limit.
-    let clean_base: String = sanitize_id_for_filename(base_id).chars().take(18).collect();
-    let stem = format!("{clean_base}_r{}", unix_to_local_hhmmss(started_unix));
+    let stem = suffixed_archive_key(base_id, 'r', started_unix);
+    let mut cand = stem.clone();
+    let mut suffix = 2u32;
+    while match_record_path(archive_dir, date, &cand).exists()
+        || queued.iter().any(|rec| rec.date == date && rec.match_id == cand)
+    {
+        cand = format!("{stem}_{suffix}");
+        suffix += 1;
+    }
+    cand
+}
+
+/// Generates a unique archive key when the same on-screen Match ID is reused on the same day
+/// by a distinct live game (> 6h apart), while keeping it discoverable on subsequent re-binds.
+pub fn unique_same_day_archive_key(
+    archive_dir: &Path,
+    date: &str,
+    base_id: &str,
+    started_unix: u64,
+    queued: &[MatchRecord],
+) -> String {
+    let stem = dated_archive_key(base_id, started_unix);
     let mut cand = stem.clone();
     let mut suffix = 2u32;
     while match_record_path(archive_dir, date, &cand).exists()
@@ -623,12 +750,55 @@ fn manual_archive_paths(
 
 const ARCHIVE_BACKUP_FILE: &str = "unsaved_archive_backup.json";
 
-pub fn load_archive_backups(base_dir: &Path) -> Result<Vec<MatchRecord>, String> {
-    match fs::read_to_string(base_dir.join(ARCHIVE_BACKUP_FILE)) {
-        Ok(raw) => serde_json::from_str(raw.trim_start_matches('\u{FEFF}')).map_err(|e| e.to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
+pub(crate) fn quarantine_corrupt_file(path: &Path) -> Result<(), String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+
+    let src = HSTRING::from(path);
+    let mut suffix = 0u32;
+    loop {
+        let mut dst = path.as_os_str().to_os_string();
+        dst.push(".corrupt");
+        if suffix > 0 {
+            dst.push(format!(".{suffix}"));
+        }
+        // MoveFileW never replaces a destination, even if another writer just created it.
+        match unsafe { MoveFileW(&src, &HSTRING::from(dst)) } {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ERROR_ALREADY_EXISTS.to_hresult()
+                || e.code() == ERROR_FILE_EXISTS.to_hresult() => suffix += 1,
+            Err(e) => return Err(format!("quarantine {}: {e}", path.display())),
+        }
     }
+}
+
+pub fn load_archive_backups(base_dir: &Path) -> Result<Vec<MatchRecord>, String> {
+    let path = base_dir.join(ARCHIVE_BACKUP_FILE);
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str(raw.trim_start_matches('\u{FEFF}')) {
+                Ok(records) => return Ok(records),
+                Err(_) => {
+                    quarantine_corrupt_file(&path)?;
+                    return Ok(Vec::new());
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                quarantine_corrupt_file(&path)?;
+                return Ok(Vec::new());
+            }
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        }
+    }
+    Err(last_err.map(|e| e.to_string()).unwrap_or_default())
 }
 
 pub fn save_archive_backups(base_dir: &Path, records: &[MatchRecord]) -> Result<(), String> {
@@ -640,26 +810,25 @@ fn parse_record(raw: &str) -> serde_json::Result<MatchRecord> {
         .map(MatchRecord::normalize_roster)
 }
 
-fn try_load_match_detail(
-    archive_dir: &Path,
-    date: &str,
-    match_id: &str,
-) -> Result<Option<MatchRecord>, String> {
-    let Some(path) = existing_match_record_path(archive_dir, date, match_id) else {
-        return Ok(None);
-    };
+fn try_load_match_detail_at(path: &Path) -> Result<Option<MatchRecord>, String> {
     if !path.is_file() {
         return Ok(None);
     }
     let mut last_err = None;
     for attempt in 0..3 {
-        match fs::read_to_string(&path) {
-            Ok(raw) => {
-                let rec = parse_record(&raw)
-                    .map_err(|e| format!("parse {}: {e}", path.display()))?;
-                return Ok(Some(rec));
-            }
+        match fs::read_to_string(path) {
+            Ok(raw) => match parse_record(&raw) {
+                Ok(rec) => return Ok(Some(rec)),
+                Err(_) => {
+                    quarantine_corrupt_file(path)?;
+                    return Ok(None);
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                quarantine_corrupt_file(path)?;
+                return Ok(None);
+            }
             Err(e) => {
                 last_err = Some(e);
                 if attempt < 2 {
@@ -675,20 +844,143 @@ fn try_load_match_detail(
     ))
 }
 
+pub(crate) fn records_same_match(
+    a_date: &str,
+    a_started: u64,
+    b_date: &str,
+    b_started: u64,
+    match_id: &str,
+) -> bool {
+    if match_id.starts_with("manual_") || a_started == 0 || b_started == 0 {
+        return a_date == b_date;
+    }
+    a_started.abs_diff(b_started) <= 6 * 3600
+}
+
+fn is_same_match_record(a: &MatchRecord, b: &MatchRecord) -> bool {
+    a.from_video == b.from_video
+        && a.match_id == b.match_id
+        && records_same_match(
+            &a.date,
+            a.started_at_unix,
+            &b.date,
+            b.started_at_unix,
+            &a.match_id,
+        )
+}
+
 pub fn save_existing_match_record(
     archive_dir: &Path,
     rec: &MatchRecord,
 ) -> Result<PathBuf, String> {
-    let path = match_record_path(archive_dir, &rec.date, &rec.match_id);
-    let existing = try_load_match_detail(archive_dir, &rec.date, &rec.match_id)?;
-    let record = existing.map_or_else(|| rec.clone(), |existing| {
-        if existing.updated_at_unix > rec.updated_at_unix {
-            merge_archive_records(rec, &existing)
+    let mut loaded_paths: Vec<PathBuf> = Vec::new();
+    let mut record = rec.clone();
+
+    let dated_path = match_record_path(archive_dir, &rec.date, &rec.match_id);
+    if let Some(existing) = try_load_match_detail_at(&dated_path)? {
+        if is_same_match_record(&existing, rec) {
+            loaded_paths.push(dated_path.clone());
+            record = if existing.updated_at_unix > record.updated_at_unix {
+                merge_archive_records(&record, &existing)
+            } else {
+                merge_archive_records(&existing, &record)
+            };
         } else {
-            merge_archive_records(&existing, rec)
+            // Manual saves can bypass live restore. Reuse the same separate file on retries,
+            // stepping past any unrelated file occupying the stem.
+            let stem = dated_archive_key(&rec.match_id, rec.started_at_unix);
+            let mut cand = stem.clone();
+            let mut suffix = 2u32;
+            loop {
+                let cand_path = match_record_path(archive_dir, &rec.date, &cand);
+                if let Some(cand_rec) = try_load_match_detail_at(&cand_path)? {
+                    let mut probe = rec.clone();
+                    probe.match_id = cand.clone();
+                    if is_same_match_record(&cand_rec, &probe) {
+                        break;
+                    }
+                    cand = format!("{stem}_{suffix}");
+                    suffix += 1;
+                } else {
+                    break;
+                }
+            }
+            record.match_id = cand;
         }
-    });
-    write_match_record(archive_dir, &path, record)
+    }
+    if let Some(safe_id) = sanitize_existing_id(&record.match_id) {
+        let flat = archive_dir.join(format!("{safe_id}.json"));
+        if flat != dated_path && flat.is_file() {
+            if let Some(flat_rec) = try_load_match_detail_at(&flat)? {
+                if is_same_match_record(&flat_rec, &record) {
+                    loaded_paths.push(flat);
+                    record = if flat_rec.updated_at_unix > record.updated_at_unix {
+                        merge_archive_records(&record, &flat_rec)
+                    } else {
+                        merge_archive_records(&flat_rec, &record)
+                    };
+                }
+            }
+        }
+    }
+
+    // For real Match IDs, also check both adjacent civil days (DST-independent) in case a
+    // cross-midnight outage wrote fragments on either side of midnight.
+    if !rec.match_id.starts_with("manual_") && rec.started_at_unix > 0 {
+        if let Some(safe_id) = sanitize_existing_id(&record.match_id) {
+            for delta in [-1i64, 1i64] {
+                let Some(adj_day) = shift_civil_ymd(&rec.date, delta) else {
+                    continue;
+                };
+                let adj_path = archive_dir.join(&adj_day).join(format!("{safe_id}.json"));
+                if loaded_paths.iter().any(|p| p == &adj_path) || !adj_path.is_file() {
+                    continue;
+                }
+                if let Some(adj_rec) = try_load_match_detail_at(&adj_path)? {
+                    if is_same_match_record(&adj_rec, &record) {
+                        loaded_paths.push(adj_path);
+                        record = if adj_rec.updated_at_unix > record.updated_at_unix {
+                            merge_archive_records(&record, &adj_rec)
+                        } else {
+                            merge_archive_records(&adj_rec, &record)
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    let mut path = match_record_path(archive_dir, &record.date, &record.match_id);
+    for _ in 0..3 {
+        if loaded_paths.iter().any(|p| p == &path) || !path.is_file() {
+            break;
+        }
+        let Some(target_existing) = try_load_match_detail_at(&path)? else {
+            break;
+        };
+        if !is_same_match_record(&target_existing, &record) {
+            return Err(format!("archive key already in use: {}", record.match_id));
+        }
+        loaded_paths.push(path.clone());
+        record = if target_existing.updated_at_unix > record.updated_at_unix {
+            merge_archive_records(&record, &target_existing)
+        } else {
+            merge_archive_records(&target_existing, &record)
+        };
+        path = match_record_path(archive_dir, &record.date, &record.match_id);
+    }
+
+    let written = write_match_record(archive_dir, &path, record)?;
+    for old in loaded_paths {
+        if old != written && old.is_file() {
+            match fs::remove_file(&old) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove {}: {e}", old.display())),
+            }
+        }
+    }
+    Ok(written)
 }
 
 fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent, team_size: usize) -> MatchEvent {
@@ -887,14 +1179,6 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
             tracker.hud_alive = combined.hud_alive.or(tracker.min_hud_alive);
             let logical_ms = newer.updated_at_unix.max(older.updated_at_unix) * 1000;
             let mut rebuilt = build_match_record(&tracker, logical_ms, None);
-            let event_span_secs = match (rebuilt.events.first(), rebuilt.events.last()) {
-                (Some(first), Some(last)) => last.at_ms.saturating_sub(first.at_ms) / 1000,
-                _ => 0,
-            };
-            rebuilt.duration_secs = older
-                .duration_secs
-                .max(newer.duration_secs)
-                .max(event_span_secs);
             rebuilt.updated_at_unix = older.updated_at_unix.max(newer.updated_at_unix);
             rebuilt
         } else {
@@ -903,7 +1187,6 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
             rec.hud_alive = cur_hud;
             rec.min_hud_alive = min_hud;
             rec.max_hud_alive = max_hud;
-            rec.duration_secs = rec.duration_secs.max(older.duration_secs);
             rec
         }
     } else {
@@ -950,17 +1233,28 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
             .or(tracker.min_hud_alive);
         let logical_ms = newer.updated_at_unix.max(older.updated_at_unix) * 1000;
         let mut merged = build_match_record(&tracker, logical_ms, None);
-        let event_span_secs = match (merged.events.first(), merged.events.last()) {
-            (Some(first), Some(last)) => last.at_ms.saturating_sub(first.at_ms) / 1000,
-            _ => 0,
-        };
-        merged.duration_secs = older
-            .duration_secs
-            .max(newer.duration_secs)
-            .max(event_span_secs);
         merged.updated_at_unix = older.updated_at_unix.max(newer.updated_at_unix);
         merged
     };
+    let (earliest_started, earliest_date) = match (older.started_at_unix, newer.started_at_unix) {
+        (0, b) => (b, newer.date.as_str()),
+        (a, 0) => (a, older.date.as_str()),
+        (a, b) if a <= b => (a, older.date.as_str()),
+        (_, b) => (b, newer.date.as_str()),
+    };
+    record.started_at_unix = earliest_started;
+    // Measure both ends from the shared start, including quiet time outside the feed.
+    let end_offset = |r: &MatchRecord| {
+        r.started_at_unix.saturating_sub(earliest_started).saturating_add(r.duration_secs)
+    };
+    let event_span = match (record.events.first(), record.events.last()) {
+        (Some(first), Some(last)) => last.at_ms.saturating_sub(first.at_ms) / 1000,
+        _ => 0,
+    };
+    record.duration_secs = end_offset(older).max(end_offset(newer)).max(event_span);
+    if !earliest_date.is_empty() {
+        record.date = earliest_date.to_string();
+    }
     record.pre_bind_started_unix = newer.pre_bind_started_unix.or(older.pre_bind_started_unix);
     for (&tid, &rgb) in &older.team_colors {
         record.team_colors.entry(tid).or_insert(rgb);
@@ -987,12 +1281,42 @@ pub fn save_match_record(
     tracker: &MatchTracker,
     logical_now_ms: u64,
 ) -> Result<PathBuf, String> {
-    let record = build_match_record(tracker, logical_now_ms, None);
-    let path = match_record_path(archive_dir, &record.date, &record.match_id);
-    let has_existing = existing_match_record_path(archive_dir, &record.date, &record.match_id)
-        .is_some_and(|p| p.is_file());
-    if !tracker.use_absolute_ts && has_existing {
+    let mut record = build_match_record(tracker, logical_now_ms, None);
+    if !tracker.use_absolute_ts {
         return save_existing_match_record(archive_dir, &record);
+    }
+    // Video analyses use video-relative timestamps and must never overwrite a live match archive
+    // (or a different video session sharing the same Match ID and date). On conflict, choose a
+    // deterministic `_vHHMMSS` key tied to this review's `started_at_unix` so repeated saves of
+    // the same video review update their own file.
+    let mut path = match_record_path(archive_dir, &record.date, &record.match_id);
+    if let Some(existing) = try_load_match_detail_at(&path)? {
+        let same_video_review = existing.from_video
+            && existing.match_id == record.match_id
+            && existing.started_at_unix == record.started_at_unix;
+        if !same_video_review {
+            let stem = video_archive_key(&record.match_id, record.started_at_unix);
+            let mut cand = stem.clone();
+            let mut suffix = 2u32;
+            loop {
+                let cand_path = match_record_path(archive_dir, &record.date, &cand);
+                if let Some(cand_existing) = try_load_match_detail_at(&cand_path)? {
+                    if cand_existing.from_video
+                        && cand_existing.match_id == cand
+                        && cand_existing.started_at_unix == record.started_at_unix
+                    {
+                        path = cand_path;
+                        break;
+                    }
+                    cand = format!("{stem}_{suffix}");
+                    suffix += 1;
+                } else {
+                    path = cand_path;
+                    break;
+                }
+            }
+            record.match_id = cand;
+        }
     }
     write_match_record(archive_dir, &path, record)
 }
@@ -1002,7 +1326,7 @@ fn write_match_record(
     path: &Path,
     mut record: MatchRecord,
 ) -> Result<PathBuf, String> {
-    let mut temp_paths: Vec<PathBuf> = if !record.match_id.starts_with("manual_") {
+    let mut temp_paths: Vec<PathBuf> = if !record.from_video && !record.match_id.starts_with("manual_") {
         manual_archive_paths(archive_dir, Some(record.started_at_unix), record.pre_bind_started_unix)
             .into_iter()
             .filter(|p| p != path && p.is_file())
@@ -1010,20 +1334,31 @@ fn write_match_record(
     } else {
         Vec::new()
     };
-    if let Some(safe_id) = sanitize_existing_id(&record.match_id) {
-        let flat = archive_dir.join(format!("{safe_id}.json"));
-        if flat != path && flat.is_file() && !temp_paths.contains(&flat) {
-            temp_paths.push(flat);
+    if !record.from_video {
+        if let Some(safe_id) = sanitize_existing_id(&record.match_id) {
+            let flat = archive_dir.join(format!("{safe_id}.json"));
+            if flat != path && flat.is_file() && !temp_paths.contains(&flat) {
+                if fs::read_to_string(&flat)
+                    .ok()
+                    .and_then(|raw| parse_record(&raw).ok())
+                    .is_some_and(|flat_rec| is_same_match_record(&flat_rec, &record))
+                {
+                    temp_paths.push(flat);
+                }
+            }
         }
     }
 
     // Preserve manual Win/Loss override from existing final file or migrated temporary `manual_*` file
-    let existing_manual = read_manual_outcome(path)
-        .or_else(|| temp_paths.iter().find_map(|p| read_manual_outcome(p)));
+    // only when the incoming record does not already carry a manual override.
+    if !record.outcome_manual {
+        let existing_manual = read_manual_outcome(path)
+            .or_else(|| temp_paths.iter().find_map(|p| read_manual_outcome(p)));
 
-    if let Some(outcome) = existing_manual {
-        record.outcome = outcome;
-        record.outcome_manual = true;
+        if let Some(outcome) = existing_manual {
+            record.outcome = outcome;
+            record.outcome_manual = true;
+        }
     }
     atomic_write_json(path, &record)?;
 
@@ -1034,38 +1369,127 @@ fn write_match_record(
     Ok(path.to_path_buf())
 }
 
-/// Looks up a previously saved archive record by Match ID (searches today, yesterday, all date dirs, and flat files).
-pub fn find_archived_match(archive_dir: &Path, match_id: &str) -> Option<MatchRecord> {
+pub(crate) fn matches_resumable_base_id(rec_id: &str, query_id: &str) -> bool {
+    if rec_id == query_id {
+        return true;
+    }
+    if query_id.starts_with("manual_")
+        || query_id.contains("_r")
+        || query_id.contains("_d")
+        || query_id.contains("_v")
+    {
+        return false;
+    }
+    rec_id
+        .strip_prefix(query_id)
+        .is_some_and(|rest| rest.starts_with("_d"))
+}
+
+/// Looks up a previously saved live archive record by Match ID (including same-day `_d*` keys
+/// created on ID reuse, while ignoring explicit manual-reset `_r*` keys and video analyses).
+/// Merges any same-match fragments across midnight and prefers a record within the 6h window of `near_unix`.
+pub fn find_archived_match_near(
+    archive_dir: &Path,
+    match_id: &str,
+    near_unix: Option<u64>,
+) -> Option<MatchRecord> {
     let safe_id = sanitize_existing_id(match_id)?;
-    let target_name = format!("{safe_id}.json");
+    let exact_name = format!("{safe_id}.json");
+    let allow_same_day_keys = !match_id.starts_with("manual_")
+        && !match_id.contains("_r")
+        && !match_id.contains("_d")
+        && !match_id.contains("_v");
+    let same_day_prefix = format!("{safe_id}_d");
     let entries = fs::read_dir(archive_dir).ok()?;
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.is_dir())
         .collect();
-    // Search newest dates first
+    // Search newest dates first, then legacy flat file
     dirs.sort();
     dirs.reverse();
+    let mut candidates: Vec<PathBuf> = Vec::new();
     for dir in dirs {
-        let cand = dir.join(&target_name);
-        if cand.is_file() {
-            if let Ok(raw) = fs::read_to_string(&cand) {
-                if let Ok(rec) = parse_record(&raw) {
-                    return Some(rec);
-                }
+        let exact = dir.join(&exact_name);
+        if exact.is_file() {
+            candidates.push(exact);
+        }
+        if allow_same_day_keys {
+            if let Ok(files) = fs::read_dir(&dir) {
+                let mut extra: Vec<PathBuf> = files
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension().and_then(|s| s.to_str()) == Some("json")
+                            && p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .is_some_and(|stem| stem.starts_with(&same_day_prefix))
+                    })
+                    .collect();
+                extra.sort();
+                extra.reverse();
+                candidates.extend(extra);
             }
         }
     }
-    let flat = archive_dir.join(&target_name);
+    let flat = archive_dir.join(&exact_name);
     if flat.is_file() {
-        if let Ok(raw) = fs::read_to_string(&flat) {
-            if let Ok(rec) = parse_record(&raw) {
-                return Some(rec);
-            }
+        candidates.push(flat);
+    }
+
+    let mut groups: Vec<MatchRecord> = Vec::new();
+    for cand in candidates {
+        let Ok(raw) = fs::read_to_string(&cand) else {
+            continue;
+        };
+        let Ok(rec) = parse_record(&raw) else {
+            continue;
+        };
+        if rec.from_video || !matches_resumable_base_id(&rec.match_id, match_id) {
+            continue;
+        }
+        if let Some(existing) = groups.iter_mut().find(|cur| is_same_match_record(cur, &rec)) {
+            *existing = if existing.updated_at_unix > rec.updated_at_unix {
+                merge_archive_records(&rec, existing)
+            } else {
+                merge_archive_records(existing, &rec)
+            };
+        } else {
+            groups.push(rec);
         }
     }
-    None
+    if let Some(near) = near_unix.filter(|&t| t > 0) {
+        let near_date = unix_to_local_ymd(near);
+        if let Some(in_window) = groups
+            .iter()
+            .filter(|rec| {
+                records_same_match(&near_date, near, &rec.date, rec.started_at_unix, match_id)
+            })
+            .max_by(|a, b| {
+                a.updated_at_unix
+                    .cmp(&b.updated_at_unix)
+                    .then_with(|| a.started_at_unix.cmp(&b.started_at_unix))
+            })
+            .cloned()
+        {
+            return Some(in_window);
+        }
+    }
+    groups.into_iter().max_by(|a, b| {
+        a.date
+            .cmp(&b.date)
+            .then_with(|| a.updated_at_unix.cmp(&b.updated_at_unix))
+            .then_with(|| a.started_at_unix.cmp(&b.started_at_unix))
+    })
+}
+
+/// Looks up a previously saved live archive record by Match ID (searches all date dirs newest-first and flat files,
+/// merging any same-match fragments across midnight so a stale locked duplicate never hides earlier/newer events).
+#[cfg(test)]
+pub fn find_archived_match(archive_dir: &Path, match_id: &str) -> Option<MatchRecord> {
+    find_archived_match_near(archive_dir, match_id, None)
 }
 
 pub fn load_match_detail(archive_dir: &Path, date: &str, match_id: &str) -> Option<MatchRecord> {
@@ -1094,17 +1518,89 @@ pub fn set_match_outcome(
     atomic_write_json(&path, &rec)
 }
 
-pub fn delete_match_record(archive_dir: &Path, date: &str, match_id: &str) -> Result<(), String> {
-    let Some(path) = existing_match_record_path(archive_dir, date, match_id) else {
+pub fn delete_match_record_with_start(
+    archive_dir: &Path,
+    date: &str,
+    match_id: &str,
+    known_started: Option<u64>,
+) -> Result<(), String> {
+    let Some(primary) = existing_match_record_path(archive_dir, date, match_id) else {
         return Ok(());
     };
-    if path.is_file() {
-        fs::remove_file(&path).map_err(|e| format!("remove {}: {e}", path.display()))?;
+    let primary_rec = if primary.is_file() {
+        fs::read_to_string(&primary)
+            .ok()
+            .and_then(|raw| parse_record(&raw).ok())
+    } else {
+        None
+    };
+    let target_started = primary_rec
+        .as_ref()
+        .map(|r| r.started_at_unix)
+        .filter(|&s| s > 0)
+        .or_else(|| known_started.filter(|&s| s > 0))
+        .unwrap_or(0);
+    let target_from_video = primary_rec.as_ref().map(|r| r.from_video);
+
+    let mut to_delete: Vec<PathBuf> = Vec::new();
+    if primary.is_file() {
+        to_delete.push(primary);
     }
-    Ok(())
+    if target_started > 0 && !match_id.starts_with("manual_") {
+        if let Some(safe_id) = sanitize_existing_id(match_id) {
+            let mut extra = Vec::new();
+            for delta in [-1i64, 1i64] {
+                if let Some(adj_day) = shift_civil_ymd(date, delta) {
+                    extra.push(archive_dir.join(adj_day).join(format!("{safe_id}.json")));
+                }
+            }
+            extra.push(archive_dir.join(format!("{safe_id}.json")));
+            for cand in extra {
+                if to_delete.iter().any(|p| p == &cand) || !cand.is_file() {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&cand) else {
+                    continue;
+                };
+                let Ok(cand_rec) = parse_record(&raw) else {
+                    continue;
+                };
+                if cand_rec.match_id == match_id
+                    && target_from_video.is_none_or(|fv| cand_rec.from_video == fv)
+                    && records_same_match(
+                        date,
+                        target_started,
+                        &cand_rec.date,
+                        cand_rec.started_at_unix,
+                        match_id,
+                    )
+                {
+                    to_delete.push(cand);
+                }
+            }
+        }
+    }
+
+    let mut errs = Vec::new();
+    for path in to_delete {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errs.push(format!("remove {}: {e}", path.display())),
+        }
+    }
+    if errs.is_empty() {
+        Ok(())
+    } else {
+        Err(errs.join("; "))
+    }
 }
 
-pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
+pub fn delete_match_record(archive_dir: &Path, date: &str, match_id: &str) -> Result<(), String> {
+    delete_match_record_with_start(archive_dir, date, match_id, None)
+}
+
+pub(crate) fn load_archive_files(archive_dir: &Path) -> Vec<MatchRecord> {
     let mut records = Vec::new();
     let Ok(entries) = fs::read_dir(archive_dir) else {
         return records;
@@ -1136,8 +1632,29 @@ pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
             }
         }
     }
-    records.sort_by_key(|r| r.started_at_unix);
     records
+}
+
+pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
+    // A merged file and its locked predecessor can coexist until the next save.
+    // Reconcile them before filtering by date or counting events.
+    let mut files = load_archive_files(archive_dir);
+    files.sort_by(|a, b| a.match_id.cmp(&b.match_id)
+        .then_with(|| a.started_at_unix.cmp(&b.started_at_unix)));
+    let mut matches: Vec<MatchRecord> = Vec::new();
+    for rec in files {
+        if let Some(prev) = matches.last_mut().filter(|p| is_same_match_record(p, &rec)) {
+            *prev = if prev.updated_at_unix > rec.updated_at_unix {
+                merge_archive_records(&rec, prev)
+            } else {
+                merge_archive_records(prev, &rec)
+            };
+        } else {
+            matches.push(rec);
+        }
+    }
+    matches.sort_by_key(|r| r.started_at_unix);
+    matches
 }
 
 fn is_environmental_cause(name: &str, icon: Option<&str>) -> bool {
@@ -2339,6 +2856,371 @@ mod tests {
         );
         assert_ne!(k1, k2);
         assert!(k2.len() <= 32);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_backup_and_match_files_quarantine_and_merge_keeps_earliest_start() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("pubg_matchlog_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1) Corrupt unsaved_archive_backup.json gets quarantined instead of bricking saves/deletes
+        fs::write(dir.join(ARCHIVE_BACKUP_FILE), "{corrupt json").unwrap();
+        let backups = load_archive_backups(&dir).unwrap();
+        assert!(backups.is_empty());
+        assert!(dir.join(format!("{ARCHIVE_BACKUP_FILE}.corrupt")).is_file());
+
+        // 2) Corrupt match archive file gets quarantined so saving a valid record succeeds
+        let archive_dir = dir.join("matches");
+        let day_dir = archive_dir.join("2026-12-28");
+        fs::create_dir_all(&day_dir).unwrap();
+        fs::write(day_dir.join("abc123.json"), "{truncated").unwrap();
+        let mut t = MatchTracker::new(2);
+        t.current_match_id = Some("abc123".into());
+        t.started_at_unix = Some(1_700_001_000);
+        let mut rec = build_match_record(&t, 10_000, None);
+        rec.date = "2026-12-28".into();
+        rec.match_id = "abc123".into();
+        save_existing_match_record(&archive_dir, &rec).unwrap();
+        assert!(day_dir.join("abc123.json.corrupt").is_file());
+        assert!(load_match_detail(&archive_dir, "2026-12-28", "abc123").is_some());
+
+        let damaged = day_dir.join("abc123.json");
+        let previous = day_dir.join("abc123.json.corrupt");
+        fs::write(&damaged, "{partial").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&previous).unwrap();
+        save_existing_match_record(&archive_dir, &rec).unwrap();
+        drop(held);
+        assert_eq!(fs::read_to_string(&previous).unwrap(), "{truncated");
+        assert_eq!(fs::read_to_string(day_dir.join("abc123.json.corrupt.1")).unwrap(), "{partial");
+
+        fs::write(&damaged, "{locked").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(1).open(&damaged).unwrap();
+        assert!(save_existing_match_record(&archive_dir, &rec).is_err());
+        drop(held);
+        assert_eq!(fs::read_to_string(&damaged).unwrap(), "{locked");
+        save_existing_match_record(&archive_dir, &rec).unwrap();
+
+        // 3) merge_archive_records preserves the earlier non-zero started_at_unix
+        let mut older = rec.clone();
+        older.started_at_unix = 1_700_000_100;
+        older.updated_at_unix = 1_700_000_200;
+        older.duration_secs = 100;
+        let mut newer = rec.clone();
+        newer.started_at_unix = 1_700_001_000;
+        newer.updated_at_unix = 1_700_001_200;
+        newer.duration_secs = 200;
+        let merged = merge_archive_records(&older, &newer);
+        assert_eq!(merged.started_at_unix, 1_700_000_100);
+        assert_eq!(merged.duration_secs, 1_100);
+
+        // 4) Non-UTF-8 corrupt backup and match files are quarantined cleanly
+        fs::write(dir.join(ARCHIVE_BACKUP_FILE), [0xFF, 0xFE, 0x00, 0x80]).unwrap();
+        assert!(load_archive_backups(&dir).unwrap().is_empty());
+        fs::write(day_dir.join("badutf.json"), [0xFF, 0xFE, 0x81]).unwrap();
+        let mut rec_utf = rec.clone();
+        rec_utf.match_id = "badutf".into();
+        save_existing_match_record(&archive_dir, &rec_utf).unwrap();
+        assert!(day_dir.join("badutf.json.corrupt").is_file());
+
+        // 5) Midnight-crossing merge keeps record.date aligned with earliest started_at_unix
+        let mut pre_mid = rec.clone();
+        pre_mid.date = "2026-12-27".into();
+        pre_mid.started_at_unix = 1_700_000_100;
+        pre_mid.updated_at_unix = 1_700_000_200;
+        let mut post_mid = rec.clone();
+        post_mid.date = "2026-12-28".into();
+        post_mid.started_at_unix = 1_700_000_900;
+        post_mid.updated_at_unix = 1_700_001_200;
+        let merged_mid = merge_archive_records(&pre_mid, &post_mid);
+        assert_eq!(merged_mid.started_at_unix, 1_700_000_100);
+        assert_eq!(merged_mid.date, "2026-12-27");
+
+        // 6) save_existing_match_record migrating across dates merges with existing target-date file
+        // and removes the superseded source-date file so Analytics never double-counts
+        let mut target_prev = pre_mid.clone();
+        target_prev.match_id = "mid123".into();
+        target_prev.outcome = "win".into();
+        target_prev.outcome_manual = true;
+        save_existing_match_record(&archive_dir, &target_prev).unwrap();
+        let mut stale_next_day = pre_mid.clone();
+        stale_next_day.match_id = "mid123".into();
+        stale_next_day.date = "2026-12-27".into();
+        let stale_path = archive_dir.join("2026-12-28").join("mid123.json");
+        atomic_write_json(&stale_path, &stale_next_day).unwrap();
+        let mut incoming_next_day = post_mid.clone();
+        incoming_next_day.match_id = "mid123".into();
+        let written = save_existing_match_record(&archive_dir, &incoming_next_day).unwrap();
+        assert_eq!(written, archive_dir.join("2026-12-27").join("mid123.json"));
+        assert!(!stale_path.exists(), "superseded post-midnight duplicate must be removed");
+        let loaded_mid = load_match_detail(&archive_dir, "2026-12-27", "mid123").unwrap();
+        assert_eq!(loaded_mid.outcome, "win");
+        assert!(loaded_mid.outcome_manual);
+
+        // 7) Newer outcome_manual override must NOT be clobbered by older on-disk manual outcome
+        let mut old_manual = rec.clone();
+        old_manual.match_id = "man123".into();
+        old_manual.date = "2026-12-28".into();
+        old_manual.outcome = "loss".into();
+        old_manual.outcome_manual = true;
+        old_manual.updated_at_unix = 100;
+        save_existing_match_record(&archive_dir, &old_manual).unwrap();
+        let mut new_manual = old_manual.clone();
+        new_manual.outcome = "win".into();
+        new_manual.outcome_manual = true;
+        new_manual.updated_at_unix = 200;
+        save_existing_match_record(&archive_dir, &new_manual).unwrap();
+        let loaded_man = load_match_detail(&archive_dir, "2026-12-28", "man123").unwrap();
+        assert_eq!(loaded_man.outcome, "win");
+        assert!(loaded_man.outcome_manual);
+
+        // 8) Cross-midnight backup save when rec.date has no file merges into adjacent previous-day file
+        let mut prev_day_rec = rec.clone();
+        prev_day_rec.match_id = "xmid01".into();
+        prev_day_rec.started_at_unix = 1_700_086_100;
+        prev_day_rec.updated_at_unix = 1_700_086_200;
+        prev_day_rec.date = unix_to_local_ymd(prev_day_rec.started_at_unix.saturating_sub(86_400));
+        let prev_day_path = save_existing_match_record(&archive_dir, &prev_day_rec).unwrap();
+        let mut next_day_rec = prev_day_rec.clone();
+        next_day_rec.started_at_unix = prev_day_rec.started_at_unix + 600;
+        next_day_rec.updated_at_unix = prev_day_rec.updated_at_unix + 700;
+        next_day_rec.date = unix_to_local_ymd(next_day_rec.started_at_unix);
+        assert_ne!(next_day_rec.date, prev_day_rec.date);
+        let written_xmid = save_existing_match_record(&archive_dir, &next_day_rec).unwrap();
+        assert_eq!(written_xmid, prev_day_path);
+        assert!(!archive_dir.join(&next_day_rec.date).join("xmid01.json").exists());
+
+        // 9) Windows read lock on superseded file returns Err instead of silently leaving duplicates
+        let mut lock_prev = pre_mid.clone();
+        lock_prev.match_id = "lck123".into();
+        save_existing_match_record(&archive_dir, &lock_prev).unwrap();
+        let lock_stale_path = archive_dir.join("2026-12-28").join("lck123.json");
+        atomic_write_json(&lock_stale_path, &lock_prev).unwrap();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&lock_stale_path)
+            .unwrap();
+        let mut lock_incoming = post_mid.clone();
+        lock_incoming.match_id = "lck123".into();
+        assert!(save_existing_match_record(&archive_dir, &lock_incoming).is_err());
+        assert_eq!(load_all_matches(&archive_dir).iter().filter(|r| r.match_id == "lck123").count(), 1);
+        drop(held);
+        save_existing_match_record(&archive_dir, &lock_incoming).unwrap();
+        assert!(!lock_stale_path.exists());
+
+        // 10) Symmetric cross-midnight merge (next_day saved first, then prev_day replayed) + civil DST date shift
+        assert_eq!(shift_civil_ymd("2026-03-30", -1).as_deref(), Some("2026-03-29"));
+        assert_eq!(shift_civil_ymd("2024-03-01", -1).as_deref(), Some("2024-02-29"));
+        assert_eq!(shift_civil_ymd("2026-12-31", 1).as_deref(), Some("2027-01-01"));
+        let mut sym_next = next_day_rec.clone();
+        sym_next.match_id = "xmid02".into();
+        sym_next.date = "2026-12-28".into();
+        sym_next.started_at_unix = 1_700_086_700;
+        sym_next.updated_at_unix = 1_700_086_900;
+        let sym_next_path = save_existing_match_record(&archive_dir, &sym_next).unwrap();
+        assert!(sym_next_path.is_file());
+        let mut sym_prev = prev_day_rec.clone();
+        sym_prev.match_id = "xmid02".into();
+        sym_prev.date = "2026-12-27".into();
+        sym_prev.started_at_unix = 1_700_086_100;
+        sym_prev.updated_at_unix = 1_700_086_200;
+        let sym_written = save_existing_match_record(&archive_dir, &sym_prev).unwrap();
+        assert_eq!(sym_written, archive_dir.join("2026-12-27").join("xmid02.json"));
+        assert!(!sym_next_path.exists(), "post-midnight duplicate must be removed when prev-day record arrives");
+
+        // 11) Live save_match_record after midnight reconciles into previous-day file instead of creating duplicate
+        let mut live_prev = rec.clone();
+        live_prev.match_id = "xmid03".into();
+        live_prev.started_at_unix = 1_700_086_100;
+        live_prev.updated_at_unix = 1_700_086_200;
+        live_prev.date = shift_civil_ymd(&unix_to_local_ymd(live_prev.started_at_unix + 600), -1).unwrap();
+        let live_prev_path = save_existing_match_record(&archive_dir, &live_prev).unwrap();
+        let mut live_t = MatchTracker::new(2);
+        live_t.current_match_id = Some("xmid03".into());
+        live_t.started_at_unix = Some(live_prev.started_at_unix + 600);
+        let live_written = save_match_record(&archive_dir, &live_t, 5_000).unwrap();
+        assert_eq!(live_written, live_prev_path);
+
+        // 12) shift_civil_ymd rejects overflow years, malformed signs, and impossible dates
+        assert_eq!(shift_civil_ymd("99999999999999999-01-01", 1), None);
+        assert_eq!(shift_civil_ymd("+2026-+01-+01", 1), None);
+        assert_eq!(shift_civil_ymd("2026-02-29", 0), None);
+        assert_eq!(shift_civil_ymd("2026-04-31", 0), None);
+        assert_eq!(shift_civil_ymd("2024-02-29", 1).as_deref(), Some("2024-03-01"));
+
+        // 13) find_archived_match merges split cross-midnight fragments & prefers newer prev-day record over stale duplicate
+        let mut frag_prev = pre_mid.clone();
+        frag_prev.match_id = "fnd123".into();
+        frag_prev.date = "2026-12-27".into();
+        frag_prev.started_at_unix = 1_700_086_100;
+        frag_prev.updated_at_unix = 1_700_087_200;
+        frag_prev.outcome = "win".into();
+        frag_prev.outcome_manual = true;
+        atomic_write_json(&archive_dir.join("2026-12-27").join("fnd123.json"), &frag_prev).unwrap();
+        let mut frag_next = post_mid.clone();
+        frag_next.match_id = "fnd123".into();
+        frag_next.date = "2026-12-28".into();
+        frag_next.started_at_unix = 1_700_086_700;
+        frag_next.updated_at_unix = 1_700_086_800;
+        frag_next.outcome = "unknown".into();
+        frag_next.outcome_manual = false;
+        atomic_write_json(&archive_dir.join("2026-12-28").join("fnd123.json"), &frag_next).unwrap();
+        let found_cross = find_archived_match(&archive_dir, "fnd123").unwrap();
+        assert_eq!(found_cross.date, "2026-12-27");
+        assert_eq!(found_cross.outcome, "win");
+        assert!(found_cross.outcome_manual);
+        let matches = load_all_matches(&archive_dir);
+        assert_eq!(matches.iter().filter(|r| r.match_id == "fnd123").count(), 1);
+
+        // 14) Legacy flat archive from an unrelated date must NOT be merged into or deleted by a reused 6-char ID,
+        // while a same-date flat archive still migrates and cleans up properly
+        let mut old_flat = pre_mid.clone();
+        old_flat.match_id = "dup777".into();
+        old_flat.date = "2026-10-01".into();
+        old_flat.started_at_unix = 1_696_161_600;
+        old_flat.updated_at_unix = 1_696_161_700;
+        old_flat.outcome = "loss".into();
+        old_flat.outcome_manual = true;
+        let old_flat_path = archive_dir.join("dup777.json");
+        atomic_write_json(&old_flat_path, &old_flat).unwrap();
+
+        let mut recent_reused = post_mid.clone();
+        recent_reused.match_id = "dup777".into();
+        recent_reused.date = "2026-12-28".into();
+        recent_reused.started_at_unix = 1_703_775_600;
+        recent_reused.updated_at_unix = 1_703_775_700;
+        recent_reused.outcome = "unknown".into();
+        recent_reused.outcome_manual = false;
+        let recent_written = save_existing_match_record(&archive_dir, &recent_reused).unwrap();
+        assert_eq!(recent_written, archive_dir.join("2026-12-28").join("dup777.json"));
+        assert!(old_flat_path.is_file(), "unrelated legacy flat file must stay intact");
+        let loaded_recent = load_match_detail(&archive_dir, "2026-12-28", "dup777").unwrap();
+        assert_eq!(loaded_recent.date, "2026-12-28");
+        assert_eq!(loaded_recent.outcome, "unknown");
+        assert!(!loaded_recent.outcome_manual);
+        assert_eq!(load_all_matches(&archive_dir).iter().filter(|r| r.match_id == "dup777").count(), 2);
+
+        // A manual save with auto-archiving disabled can reuse an ID on the same day.
+        let mut later = recent_reused.clone();
+        later.started_at_unix += 8 * 3600;
+        later.updated_at_unix += 8 * 3600;
+        let later_path = save_existing_match_record(&archive_dir, &later).unwrap();
+        assert_ne!(later_path, recent_written);
+        assert_eq!(save_existing_match_record(&archive_dir, &later).unwrap(), later_path);
+        assert_eq!(load_match_detail(&archive_dir, &later.date, &later.match_id).unwrap().started_at_unix,
+            recent_reused.started_at_unix);
+
+        let mut same_flat = recent_reused.clone();
+        same_flat.match_id = "flat01".into();
+        same_flat.outcome = "win".into();
+        same_flat.outcome_manual = true;
+        let same_flat_path = archive_dir.join("flat01.json");
+        atomic_write_json(&same_flat_path, &same_flat).unwrap();
+        let mut same_incoming = recent_reused.clone();
+        same_incoming.match_id = "flat01".into();
+        same_incoming.updated_at_unix = recent_reused.updated_at_unix + 100;
+        let migrated_flat = save_existing_match_record(&archive_dir, &same_incoming).unwrap();
+        assert_eq!(migrated_flat, archive_dir.join("2026-12-28").join("flat01.json"));
+        assert!(!same_flat_path.exists(), "same-match flat file must be cleaned up after migration");
+        let loaded_flat = load_match_detail(&archive_dir, "2026-12-28", "flat01").unwrap();
+        assert_eq!(loaded_flat.outcome, "win");
+        assert!(loaded_flat.outcome_manual);
+
+        // 15) existing_match_record_path (load/set_outcome/delete) must NOT fall back to an unrelated-date flat file
+        delete_match_record(&archive_dir, "2026-12-28", "dup777").unwrap();
+        assert!(!archive_dir.join("2026-12-28").join("dup777.json").exists());
+        delete_match_record(&archive_dir, "2026-12-28", "dup777").unwrap();
+        assert!(old_flat_path.is_file(), "repeated delete on 2026-12-28 must not delete 2026-10-01 flat file");
+        assert!(load_match_detail(&archive_dir, "2026-12-28", "dup777").is_none());
+        assert!(set_match_outcome(&archive_dir, "2026-12-28", "dup777", "win").is_err());
+        let old_still = load_match_detail(&archive_dir, "2026-10-01", "dup777").unwrap();
+        assert_eq!(old_still.outcome, "loss");
+
+        // 16) Video save must NOT overwrite live match of same date & ID; repeated saves update video's own file,
+        // and video duration tracks logical video clock rather than wall-clock pause time
+        let mut live_v = MatchTracker::new(2);
+        live_v.current_match_id = Some("vid123".into());
+        live_v.started_at_unix = Some(now_unix_secs().saturating_sub(120));
+        let make_ev = |id: u64, at_ms: u64, vic: &str| MatchEvent {
+            id,
+            ts_label: "00:10".into(),
+            at_ms,
+            last_seen_ms: Some(at_ms),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.9,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(10, 2)],
+            attacker_team: Some(10),
+            attacker_name: Some("AlphaOne".into()),
+            victim_team: 20,
+            victim_name: vic.into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        };
+        live_v.events.push(make_ev(1, 5_000, "LiveVictim1"));
+        live_v.events.push(make_ev(2, 12_000, "LiveVictim2"));
+        let live_path = save_match_record(&archive_dir, &live_v, 12_000).unwrap();
+
+        let mut vod_v = MatchTracker::new(2);
+        vod_v.use_absolute_ts = true;
+        vod_v.current_match_id = Some("vid123".into());
+        vod_v.started_at_unix = live_v.started_at_unix; // simulated 120s wall clock elapsed with pause
+        vod_v.events.push(make_ev(1, 0, "LiveVictim1"));
+        let vod_path_1 = save_match_record(&archive_dir, &vod_v, 20_000).unwrap();
+        assert_ne!(vod_path_1, live_path, "video save must not overwrite live match file");
+        let live_after = parse_record(&fs::read_to_string(&live_path).unwrap()).unwrap();
+        assert_eq!(live_after.events.len(), 2, "live match must keep both kills intact");
+        let vod_after_1 = parse_record(&fs::read_to_string(&vod_path_1).unwrap()).unwrap();
+        assert!(vod_after_1.from_video);
+        assert_eq!(vod_after_1.duration_secs, 20, "video duration must ignore 120s wall-clock pause");
+        vod_v.events.push(make_ev(2, 35_000, "VodVictim2"));
+        let vod_path_2 = save_match_record(&archive_dir, &vod_v, 40_000).unwrap();
+        assert_eq!(vod_path_2, vod_path_1, "repeated saves of same video review update its own file");
+        let vod_after_2 = parse_record(&fs::read_to_string(&vod_path_2).unwrap()).unwrap();
+        assert_eq!(vod_after_2.events.len(), 2);
+        assert_eq!(vod_after_2.duration_secs, 40);
+
+        // 17) Deleting a merged cross-midnight match removes ALL fragments and keeps unrelated matches with same ID
+        let mut del_a = pre_mid.clone();
+        del_a.match_id = "del999".into();
+        del_a.date = "2026-12-27".into();
+        del_a.started_at_unix = 1_700_086_100;
+        del_a.updated_at_unix = 1_700_086_200;
+        let del_a_path = archive_dir.join("2026-12-27").join("del999.json");
+        atomic_write_json(&del_a_path, &del_a).unwrap();
+        let mut del_b = post_mid.clone();
+        del_b.match_id = "del999".into();
+        del_b.date = "2026-12-28".into();
+        del_b.started_at_unix = 1_700_086_700;
+        del_b.updated_at_unix = 1_700_086_900;
+        let del_b_path = archive_dir.join("2026-12-28").join("del999.json");
+        atomic_write_json(&del_b_path, &del_b).unwrap();
+        let mut del_other = pre_mid.clone();
+        del_other.match_id = "del999".into();
+        del_other.date = "2026-10-01".into();
+        del_other.started_at_unix = 1_696_161_600;
+        del_other.updated_at_unix = 1_696_161_700;
+        let del_other_path = archive_dir.join("2026-10-01").join("del999.json");
+        atomic_write_json(&del_other_path, &del_other).unwrap();
+        delete_match_record(&archive_dir, "2026-12-27", "del999").unwrap();
+        assert!(!del_a_path.exists());
+        assert!(!del_b_path.exists(), "cross-midnight second fragment must be deleted too");
+        assert!(del_other_path.is_file(), "unrelated earlier match with same ID must survive");
+        assert_eq!(load_all_matches(&archive_dir).iter().filter(|r| r.match_id == "del999").count(), 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

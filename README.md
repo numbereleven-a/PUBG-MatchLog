@@ -43,12 +43,12 @@ A portable Windows utility (Rust + WebView2) — an external visual reader and m
   - Match Log and Alive use the same first sighting time. When OCR recovers a name, the confirmed team number carries over. With several opponents left, deaths that fully explain a drop in `ALIVE` preserve sightings of other players. An unexplained count change starts a new observation window and keeps the match history intact.
   - The **Alive** filter orders pinned teams first, followed by confirmed enemies and `?` candidates (candidates with known living nicknames rank higher). When `1` enemy remains, activity since the current `ALIVE` count and knocks on your squad after the last enemy death are both respected, and conflicting readings keep candidates visible. Filtered-out teams remain viewable under **All → Excluded**; estimates never add deaths to the log or archive.
 - **Inventory kill counter (`KILLED`)** — open your inventory for a few seconds; after two matching readings while `ALIVE` is visible, the screen value is shown next to the Match ID (stored separately from killfeed kills without altering archives).
-- **Lobby detection during monitor capture** — after two consecutive lobby toolbar detections without `ALIVE`, a **Lobby · End match?** prompt appears next to the Match ID to finalize and archive the match cleanly.
+- **Lobby detection** — during monitor capture and video playback, after two consecutive lobby toolbar detections without `ALIVE`, a **Lobby · End match?** prompt appears next to the Match ID to finalize and archive the match cleanly.
 - **Team Cards (Solo / Duo / Squad)** — automatic grouping by team badge number with strict slot caps (`1` in Solo, `≤ 2` in Duo, `≤ 4` in Squad):
   - per-player status: alive, knocked (with a live seconds timer and configurable auto-clear, default `45s`), dead, or recalled via blue chip;
   - slot profiles using multi-frame OCR consensus, nickname voting, and typo unification across cards, Match Log, and archive;
   - team badge colors sampled directly from the in-game badge and persisted across feed, cards, and archive;
-  - sorting by Kills, Recent activity, or Team Number (pinned teams stay on top; ties break by lower team number);
+  - sorting by Kills, Recent activity, or Team Number (pinned teams stay on top; active/partial/mixed teams rank above uncertain and wiped/excluded teams; ties break by lower team number);
   - displays each player's latest firearm (preferring guns over throwables/consumables);
   - auto-detection of your nickname and squad from bottom HUD areas plus optional manual nickname;
   - pinning (`📌`) for any team or individual nickname, wipe-credit anti-resurrection guard, and multi-stage event deduplication.
@@ -123,7 +123,7 @@ Open **Settings → Capture & OCR** and click **Capture ROI preview now** to ins
   - team slot profiles (`#N`) with multi-event nickname voting, character consensus, pixel-width matching, clan-tag awareness, and live knock timeout expiration;
   - Hamming-distance `Match ID` guard, persistent-row deduplication (`last_seen_ms`), 45s repeat-death filter, and wipe-credit anti-resurrection guard;
   - atomic JSON writes for `settings.json`, `session_state.json`, and archives (with local PC timestamps, late Match ID file migration, and disk-error backup queue);
-  - session logs in `logs/session_YYYYMMDD_HHMMSS.log` (UTF-8 with BOM, local PC time, keeps last 20 sessions).
+  - session logs in `logs/session_YYYYMMDD_HHMMSS_p<pid>.log` (UTF-8 with BOM, local PC time, keeps last 20 sessions).
 
 ### Building from Source
 
@@ -132,13 +132,14 @@ Requires Rust `stable` (`x86_64-pc-windows-msvc` or `x86_64-pc-windows-gnu`).
 The ONNX model in `models/` is embedded into the executable at build time. For PP-OCRv5, place `onnxruntime.dll` from `runtimes/win-x64/native/` of [Microsoft.ML.OnnxRuntime 1.24.2](https://www.nuget.org/packages/Microsoft.ML.OnnxRuntime/1.24.2) next to `pubg-matchlog.exe` (already included in the release ZIP). `--bench-video` respects your saved OCR engine setting.
 
 ```powershell
-# Run unit tests
+# Run unit tests (Rust + UI Alive projection)
 cargo test
+node tests/alive.test.cjs
 
 # Release build
 cargo build --release
 
-# Headless benchmark on a local video (requires ffmpeg.exe in PATH or next to exe)
+# Headless benchmark on a local video (requires ffmpeg.exe in PATH or next to exe; optional --nicknames-dir <dir>)
 .\target\release\pubg-matchlog.exe --bench-video sample_1080p.mp4 --fps 4 --team-size 2 --debug-log
 ```
 

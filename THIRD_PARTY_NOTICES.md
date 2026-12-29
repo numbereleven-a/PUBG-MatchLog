@@ -2,13 +2,13 @@
 
 ## Project License Scope
 
-All original source code, UI templates, and documentation of **PUBG-MatchLog** (`src/`, `ui/`, `build.rs`, `README.md`, `README.ru.md`) are licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`), Copyright © 2026 `numbereleven-a`. See [LICENSE](LICENSE) for full terms.
+All original source code, UI templates, tests, default list templates, app icons (`assets/app.rc`, `assets/app_icon.*`, `assets/TON.png`), and documentation of **PUBG-MatchLog** (`src/`, `ui/`, `tests/`, `defaults/`, `build.rs`, `README.md`, `README.ru.md`) are licensed under the **GNU General Public License v3.0** (`GPL-3.0-only`), Copyright © 2026 `numbereleven-a`. See [LICENSE](LICENSE) for full terms.
 
 ---
 
 ## PUBG Game Assets (`assets/`)
 
-The icons and dictionaries under `assets/icons/` and `assets/dictionaries/` originate from the official [pubg/api-assets](https://github.com/pubg/api-assets) repository.
+The icons and dictionaries under `assets/icons/` and `assets/dictionaries/` originate from the official [pubg/api-assets](https://github.com/pubg/api-assets) repository, and `assets/templates/` contains calibration templates extracted from PUBG killfeed HUD glyphs.
 
 - These game assets are **not** covered by the GNU GPLv3 license of the project's source code.
 - All rights to PUBG: BATTLEGROUNDS, weapon/killfeed silhouettes, and game trademarks belong to **KRAFTON, Inc.**

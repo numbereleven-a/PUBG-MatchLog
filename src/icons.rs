@@ -869,9 +869,11 @@ impl IconBank {
         let mut best_kill_score = 0.0f32;
         let mut best_kill_x = 0usize;
         let max_kx = search_x_max.min(w - self.kill_x.w);
+        let ky_end = self.kill_x.h.min(14);
+        let kx_end = self.kill_x.w.min(13);
         for x in search_x_min..=max_kx {
             let sum = k_ps[x + self.kill_x.w] - k_ps[x];
-            if sum < 20.0 {
+            if sum < 28.0 {
                 continue;
             }
             let sum2 = k_ps2[x + self.kill_x.w] - k_ps2[x];
@@ -883,34 +885,33 @@ impl IconBank {
             let sc = self
                 .kill_x
                 .ncc_at_with_stats(kill_map, w, x, 0, mean as f32, energy as f32);
-            if sc > best_kill_score {
-                best_kill_score = sc;
-                best_kill_x = x;
+            if sc >= 0.60 && sc > best_kill_score {
+                // Verify the candidate X has strong bright inner pixels before allowing it
+                // to shadow other Kill X candidates in the same row.
+                let mut bright_sum = 0.0f32;
+                for y in 2..ky_end {
+                    for dx in 1..kx_end {
+                        bright_sum += kill_map[y * w + x + dx];
+                    }
+                }
+                if bright_sum >= 28.0 {
+                    best_kill_score = sc;
+                    best_kill_x = x;
+                }
             }
         }
 
-        // Verify the matched X actually has strong bright pixels (rejects faint gray noise)
         if best_kill_score >= 0.60 {
-            let mut bright_sum = 0.0f32;
-            let y_end = self.kill_x.h.min(14);
-            let x_end = self.kill_x.w.min(13);
-            for y in 2..y_end {
-                for x in 1..x_end {
-                    bright_sum += kill_map[y * w + best_kill_x + x];
-                }
-            }
-            if bright_sum >= 28.0 {
-                // Check for Headshot crosshair 16..34 px to the left of X
-                let (has_hs, left_edge) = self.find_headshot_left_of(kill_map, w, best_kill_x);
-                return Some(StatusMatch {
-                    kind: StatusKind::Kill,
-                    status_x: best_kill_x,
-                    status_w: self.kill_x.w,
-                    headshot: has_hs,
-                    left_edge,
-                    score: best_kill_score,
-                });
-            }
+            // Check for Headshot crosshair 16..34 px to the left of X
+            let (has_hs, left_edge) = self.find_headshot_left_of(kill_map, w, best_kill_x);
+            return Some(StatusMatch {
+                kind: StatusKind::Kill,
+                status_x: best_kill_x,
+                status_w: self.kill_x.w,
+                headshot: has_hs,
+                left_edge,
+                score: best_kill_score,
+            });
         }
 
         // 2. Scan for DBNO crawling icon (22x16) on both knock_map and kill_map
@@ -1581,5 +1582,35 @@ mod tests {
         }
         assert!(bank.find_status_icon(&strip, &strip, w, h, 20, 180).is_none());
         assert!(bank.find_dbno_icon(&strip, w, h, 20, 180).is_none());
+    }
+
+    #[test]
+    fn dim_x_candidate_cannot_shadow_real_bright_kill_x() {
+        let assets = resolve_assets_dir().unwrap();
+        let bank = IconBank::load(&assets).unwrap();
+        let w = 200usize;
+        let h = 16usize;
+        let mut kill_map = vec![0.0f32; w * h];
+        let knock_map = vec![0.0f32; w * h];
+        let kx = &bank.kill_x;
+        let min_v = kx.zero_mean.iter().copied().fold(f32::INFINITY, f32::min);
+        let max_v = kx.zero_mean.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let span = (max_v - min_v).max(1e-4);
+        let base_vals: Vec<f32> = kx.zero_mean.iter().map(|&z| (z - min_v) / span).collect();
+        let tmpl_sum: f32 = base_vals.iter().sum();
+        let dim_scale = (23.0f32 / tmpl_sum.max(1.0)).min(0.45);
+        for y in 0..kx.h {
+            for x in 0..kx.w {
+                let v = base_vals[y * kx.w + x];
+                kill_map[y * w + 40 + x] = v * dim_scale;
+                let soft = if v > 0.1 { (v * 0.95).min(1.0) } else { 0.05 };
+                kill_map[y * w + 120 + x] = soft;
+            }
+        }
+        let found = bank
+            .find_status_icon(&kill_map, &knock_map, w, h, 20, 180)
+            .expect("bright kill X at x=120 must not be shadowed by dim X at x=40");
+        assert_eq!(found.kind, StatusKind::Kill);
+        assert_eq!(found.status_x, 120);
     }
 }

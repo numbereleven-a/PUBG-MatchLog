@@ -42,7 +42,7 @@ pub fn preview(frame: &RoiFrame, icons: &IconBank, ocr: &WinOcr,
     for (slot, (x, w, h, y, _)) in find_right_badges(&feed.rgb, feed.width, feed.height, None)
         .into_iter().take(MAX_KILLFEED_ROWS).enumerate() {
         parser.knock_badges.clear();
-        let parsed = parser.parse_slot(&feed, slot, BadgeBox { x, w, h, y }, icons, &ocr, None, false);
+        let parsed = parser.parse_slot(&feed, slot, BadgeBox { x, w, h, y }, icons, &ocr, None, false, 0);
         let result = parsed.map(|p| {
             let display = |name: &str, team| lists.corrected(name, own.is_some() && own == team, false)
                 .unwrap_or_else(|| name.to_owned());
@@ -94,9 +94,11 @@ const SIG_CACHE_MAX_AGE_FRAMES: u64 = 60;
 #[derive(Debug, Clone)]
 struct SigCacheEntry {
     last_seen_seq: u64,
+    last_seen_ms: u64,
     samples: u8,
+    independent_samples: u8,
     frozen: bool,
-    prev_cached_attack: bool,
+    prev_mismatch: bool,
     weapon_hits: u8,
     attacker_team_votes: Vec<(u8, u32, Option<[u8; 3]>)>,
     attacker_votes: Vec<(String, u32)>,
@@ -105,12 +107,14 @@ struct SigCacheEntry {
 }
 
 impl SigCacheEntry {
-    fn from_sample(frame_seq: u64, parsed: &ParsedRow) -> Self {
+    fn from_sample(frame_seq: u64, now_ms: u64, parsed: &ParsedRow) -> Self {
         let mut entry = Self {
             last_seen_seq: frame_seq,
+            last_seen_ms: now_ms,
             samples: 1,
+            independent_samples: 1,
             frozen: false,
-            prev_cached_attack: false,
+            prev_mismatch: false,
             weapon_hits: u8::from(parsed.weapon_name.is_some()),
             attacker_team_votes: Vec::with_capacity(3),
             attacker_votes: Vec::with_capacity(3),
@@ -131,17 +135,28 @@ impl SigCacheEntry {
         entry
     }
 
-    fn record_sample(&mut self, frame_seq: u64, parsed: &ParsedRow, is_clean: bool) -> ParsedRow {
-        // Never reconstruct one kind of death from the other. The journal
-        // decides between competing causes using independent observations.
+    fn is_fresh(&self, frame_seq: u64, now_ms: u64) -> bool {
+        frame_seq.saturating_sub(self.last_seen_seq) == 1
+            && now_ms >= self.last_seen_ms
+            && now_ms.saturating_sub(self.last_seen_ms) <= crate::tracker::ROW_GAP_MS
+    }
+
+    fn record_sample(
+        &mut self,
+        frame_seq: u64,
+        now_ms: u64,
+        parsed: &ParsedRow,
+        is_clean: bool,
+    ) -> ParsedRow {
+        // Never reconstruct one kind of death from the other; reset the entry on
+        // cause/PvP disagreement so stale votes cannot lock out caching or resurrect later.
         if self.row.is_cause_only != parsed.is_cause_only {
-            self.last_seen_seq = frame_seq;
-            self.prev_cached_attack = true;
-            self.frozen = false;
-            self.row.consensus_verified = false;
+            *self = Self::from_sample(frame_seq, now_ms, parsed);
+            self.prev_mismatch = true;
             return parsed.clone();
         }
         self.last_seen_seq = frame_seq;
+        self.last_seen_ms = now_ms;
         let weapon_changed = self.row.weapon_name != parsed.weapon_name;
         let exact_match = is_clean
             && self.row.attacker_team == parsed.attacker_team
@@ -220,20 +235,39 @@ impl SigCacheEntry {
                 self.row.attacker_name = Some(best_atk);
             }
         }
-        // Consensus can improve spelling for display. Only a fresh read
-        // matching the result can vote or complete a two-frame confirmation.
-        let mut out = self.row.clone();
-        out.cached_attack = out.attacker_team != parsed.attacker_team
-            || out.attacker_name != parsed.attacker_name
-            || out.weapon_name != parsed.weapon_name
-            || out.victim_name != parsed.victim_name;
+        let attack_matches = self.row.attacker_team == parsed.attacker_team
+            && self.row.attacker_name == parsed.attacker_name
+            && self.row.weapon_name == parsed.weapon_name;
+        let field_mismatch = !attack_matches || self.row.victim_name != parsed.victim_name;
         let agreed = exact_match || (self.samples >= 3 && self.has_vote_agreement());
-        self.frozen = agreed && is_clean && !weapon_changed
-            && u32::from(self.samples) >= out.required_hits()
-            && out.independent_read() && !self.prev_cached_attack;
-        self.prev_cached_attack = !out.independent_read() || weapon_changed;
+
+        // Never inject cached attack fields into a fresh non-frozen return row (that would
+        // either forge a player attack or force cached_attack=true and starve PendingEvent).
+        let mut out = if !field_mismatch {
+            if is_clean && !weapon_changed {
+                self.independent_samples = self.independent_samples.saturating_add(1);
+            }
+            self.row.clone()
+        } else {
+            let mut fresh = parsed.clone();
+            if attack_matches && is_clean && self.samples >= 3 && self.has_vote_agreement() {
+                fresh.victim_name.clone_from(&self.row.victim_name);
+                fresh.consensus_verified = true;
+            }
+            fresh
+        };
+        out.cached_attack = false;
+        self.frozen = agreed
+            && is_clean
+            && !weapon_changed
+            && !field_mismatch
+            && u32::from(self.independent_samples) >= out.required_hits()
+            && !self.prev_mismatch;
+        self.prev_mismatch = field_mismatch || weapon_changed;
         self.row.consensus_verified = self.frozen;
-        out.consensus_verified = self.frozen;
+        if self.frozen {
+            out.consensus_verified = true;
+        }
         out.row_slot = parsed.row_slot;
         out
     }
@@ -364,6 +398,7 @@ impl FrameParser {
         icons: &IconBank,
         ocr: &WinOcr,
         mut log: Option<&mut DebugLogger>,
+        now_ms: u64,
     ) -> Vec<ParsedRow> {
         self.knock_badges.clear();
         if frame.width != ROI_W || frame.height != ROI_H || frame.rgb.len() < ROI_W * ROI_H * 3 {
@@ -390,7 +425,7 @@ impl FrameParser {
                 y: y0,
             };
             if let Some(parsed) =
-                self.parse_slot(frame, slot, badge, icons, ocr, log.as_deref_mut(), true)
+                self.parse_slot(frame, slot, badge, icons, ocr, log.as_deref_mut(), true, now_ms)
             {
                 self.locked_right_edge = Some(rb_x + rb_w);
                 self.miss_at_lock = 0;
@@ -422,7 +457,7 @@ impl FrameParser {
                         y: y0,
                     };
                     if let Some(parsed) =
-                        self.parse_slot(&boosted, slot, badge, icons, ocr, log.as_deref_mut(), true)
+                        self.parse_slot(&boosted, slot, badge, icons, ocr, log.as_deref_mut(), true, now_ms)
                     {
                         self.locked_right_edge = Some(rb_x + rb_w);
                         self.miss_at_lock = 0;
@@ -481,6 +516,7 @@ impl FrameParser {
         ocr: &WinOcr,
         mut log: Option<&mut DebugLogger>,
         allow_sig_cache: bool,
+        now_ms: u64,
     ) -> Option<ParsedRow> {
         let rgb = &frame.rgb;
         let w = frame.width;
@@ -505,7 +541,8 @@ impl FrameParser {
         if scan_w < 220 {
             return None;
         }
-        let cyan_ink_hint = strip_has_cyan_ink(rgb, w, 0, scan_w, row_y0, 24);
+        let cyan_ink_hint =
+            strip_has_cyan_ink(rgb, w, scan_w.saturating_sub(280), scan_w, row_y0, 24);
         let red_ink_hint =
             strip_has_red_ink(rgb, w, scan_w.saturating_sub(280), scan_w, row_y0, 24);
         self.kill_map_buf.resize(scan_w * 16, 0.0);
@@ -696,7 +733,7 @@ impl FrameParser {
                 status.status_x.saturating_sub(110),
                 status.status_x,
                 row_y0,
-                12,
+                24,
             ) || strip_has_dim_red_ink(
                 rgb,
                 w,
@@ -734,10 +771,26 @@ impl FrameParser {
             colored_knock_map = Some(red_map);
         }
 
-        // Detect dimmed cyan ink on own-team knocks (PUBG dims cyan knock rows to teal G≈B >> R)
+        // Detect dimmed cyan ink on own-team knocks (PUBG dims cyan knock rows to teal G≈B >> R).
+        // Use distinct x-column thresholds (> max 22px badge width on the attacker/weapon side,
+        // and strictly badge-free victim strip on the right) so a single teal enemy badge never triggers it.
         let cyan_knock_hint = status.kind == StatusKind::Knock
             && !red_knock_hint
-            && strip_has_dim_cyan_ink(rgb, w, 0, status.status_x, row_y0, 14);
+            && (strip_has_dim_cyan_ink(
+                rgb,
+                w,
+                status.status_x.saturating_sub(110),
+                status.status_x,
+                row_y0,
+                24,
+            ) || strip_has_dim_cyan_ink(
+                rgb,
+                w,
+                (status.status_x + status.status_w + 4).min(scan_w),
+                scan_w,
+                row_y0,
+                12,
+            ));
         if cyan_knock_hint {
             // Compute dimmed cyan opponent channel with per-strip p40 floor subtraction
             // so bright cyan Miramar sky stays 0.0 while teammate knock text/icons remain crisp.
@@ -793,14 +846,14 @@ impl FrameParser {
         let use_cache = allow_sig_cache && sig_cacheable;
         if use_cache {
             if let Some(entry) = self.sig_cache.get_mut(&sig) {
-                let age = self.frame_seq.saturating_sub(entry.last_seen_seq);
-                if age == 1
+                if entry.is_fresh(self.frame_seq, now_ms)
                     && entry.row.victim_team == victim_team
                     && entry.row.action == status.kind
                     && entry.frozen
                     && !entry.row.is_cause_only
                 {
                     entry.last_seen_seq = self.frame_seq;
+                    entry.last_seen_ms = now_ms;
                     self.ocr_skipped_cached += 1;
                     let mut copy = entry.row.clone();
                     copy.row_slot = slot;
@@ -1070,7 +1123,7 @@ impl FrameParser {
             };
         let vic_cyan = !vic_red
             && match status.kind {
-                StatusKind::Kill => strip_has_cyan_ink(rgb, w, vic_x0, vic_x1, row_y0, 12),
+                StatusKind::Kill => strip_has_cyan_ink(rgb, w, vic_x0, vic_x1, row_y0, 10),
                 StatusKind::Knock => strip_has_dim_cyan_ink(rgb, w, vic_x0, vic_x1, row_y0, 8),
             };
         let vic_style = if vic_red {
@@ -1102,10 +1155,9 @@ impl FrameParser {
                     };
                 let atk_cyan = !atk_red
                     && match status.kind {
-                        StatusKind::Kill => strip_has_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 12),
+                        StatusKind::Kill => strip_has_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 10),
                         StatusKind::Knock => {
-                            cyan_knock_hint
-                                || strip_has_dim_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 8)
+                            strip_has_dim_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 8)
                         }
                     };
                 let atk_style = if atk_red {
@@ -1155,10 +1207,9 @@ impl FrameParser {
                     };
                 let atk_cyan = !atk_red
                     && match status.kind {
-                        StatusKind::Kill => strip_has_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 12),
+                        StatusKind::Kill => strip_has_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 10),
                         StatusKind::Knock => {
-                            cyan_knock_hint
-                                || strip_has_dim_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 8)
+                            strip_has_dim_cyan_ink(rgb, w, atk_x0, atk_x1, row_y0, 8)
                         }
                     };
                 let atk_style = if atk_red {
@@ -1270,14 +1321,13 @@ impl FrameParser {
         if use_cache {
             let is_clean_row = is_clean_parsed_row(&parsed);
             let has_fresh_entry = self.sig_cache.get(&sig).is_some_and(|e| {
-                let age = self.frame_seq.saturating_sub(e.last_seen_seq);
-                age == 1
+                e.is_fresh(self.frame_seq, now_ms)
                     && e.row.victim_team == parsed.victim_team
                     && e.row.action == parsed.action
             });
             if has_fresh_entry {
                 let entry = self.sig_cache.get_mut(&sig).unwrap();
-                return Some(entry.record_sample(self.frame_seq, &parsed, is_clean_row));
+                return Some(entry.record_sample(self.frame_seq, now_ms, &parsed, is_clean_row));
             }
             if is_clean_row
                 && self
@@ -1286,7 +1336,7 @@ impl FrameParser {
                     .is_none_or(|e| e.last_seen_seq != self.frame_seq)
             {
                 self.sig_cache
-                    .insert(sig, SigCacheEntry::from_sample(self.frame_seq, &parsed));
+                    .insert(sig, SigCacheEntry::from_sample(self.frame_seq, now_ms, &parsed));
             }
         }
         Some(parsed)
@@ -1760,33 +1810,65 @@ pub fn parse_killed_counter(bar: &RoiFrame, ocr: &WinOcr) -> Option<u8> {
 
 fn parse_killed_ru_with_en_digits(raw_ru: &str, raw_en: &str) -> Option<u8> {
     let ru_upper = raw_ru.trim().to_uppercase();
-    if ru_upper.ends_with("УБИТО") {
-        if let Some(v) = extract_leading_ascii_killed(raw_en) {
-            return Some(v);
+    if let Some(prefix) = ru_upper.strip_suffix("УБИТО").map(str::trim) {
+        if prefix.is_empty() {
+            return None;
+        }
+        if prefix.bytes().all(|b| b.is_ascii_digit()) {
+            if let Some(v) = parse_killed_text(raw_ru) {
+                return Some(v);
+            }
+        }
+        if prefix.chars().any(|ch| map_alive_digit_char(ch).is_some()) {
+            if let Some(v) = extract_leading_ascii_killed(raw_en) {
+                return Some(v);
+            }
         }
     }
     parse_killed_text(raw_ru)
 }
 
 fn extract_leading_ascii_killed(raw_en: &str) -> Option<u8> {
-    let first = raw_en
-        .split_whitespace()
-        .next()?
-        .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'));
-    if first.is_empty() || first.chars().count() > 2 {
-        return None;
-    }
     let mut digits = String::with_capacity(2);
-    for ch in first.chars() {
-        let d = match ch {
-            '0'..='9' => ch,
-            'O' | 'o' => '0',
-            'I' | 'l' | '|' => '1',
-            'S' => '5',
-            'G' => '6',
-            _ => return None,
-        };
-        digits.push(d);
+    let mut tokens = raw_en.split_whitespace();
+    while let Some(tok) = tokens.next() {
+        let clean = tok.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'));
+        if clean.is_empty() {
+            continue;
+        }
+        let mut tok_digits = String::with_capacity(2);
+        let mut all_ok = true;
+        for ch in clean.chars() {
+            match ch {
+                '0'..='9' => tok_digits.push(ch),
+                'O' | 'o' => tok_digits.push('0'),
+                'I' | 'l' | '|' => tok_digits.push('1'),
+                'S' => tok_digits.push('5'),
+                'G' => tok_digits.push('6'),
+                _ => {
+                    all_ok = false;
+                    break;
+                }
+            }
+        }
+        if all_ok && !tok_digits.is_empty() && digits.len() + tok_digits.len() <= 2 {
+            digits.push_str(&tok_digits);
+        } else {
+            if all_ok
+                || clean.bytes().all(|b| b.is_ascii_digit())
+                || tokens.any(|part| {
+                    let p = part
+                        .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'));
+                    !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+                })
+            {
+                return None;
+            }
+            break;
+        }
+    }
+    if digits.is_empty() || digits.len() > 2 {
+        return None;
     }
     digits.parse().ok()
 }
@@ -1809,7 +1891,11 @@ fn parse_killed_text(raw: &str) -> Option<u8> {
 
 fn find_ru_alive_keyword(upper: &str) -> Option<(usize, bool)> {
     // Returns (byte_index_of_keyword, keyword_includes_v_prefix)
-    if let Some(idx) = upper.find("В ЖИВ").or_else(|| upper.find("B ЖИВ")) {
+    if let Some(idx) = ["В ЖИВ", "B ЖИВ", "В ЖМВ", "B ЖМВ", "В ХИВЫ", "B ХИВЫ"]
+        .iter()
+        .filter_map(|kw| upper.find(kw))
+        .min()
+    {
         return Some((idx, true));
     }
     ["ЖИВЫХ", "ЖИВЫ", "ЖИВ", "ЖМВ", "ХИВЫ"]
@@ -1838,7 +1924,7 @@ fn map_alive_digit_char(ch: char) -> Option<char> {
 /// falling back to Cyrillic-normalized Russian OCR digits.
 pub fn parse_alive_ru_with_en_digits(raw_ru: &str, raw_en: &str) -> Option<u8> {
     let upper_ru = raw_ru.to_uppercase();
-    let (keyword, _) = find_ru_alive_keyword(&upper_ru)?;
+    let (keyword, has_v_prefix) = find_ru_alive_keyword(&upper_ru)?;
     let prefix = upper_ru[..keyword].trim();
     let mut tokens = prefix.split_whitespace();
     let first = tokens
@@ -1859,18 +1945,38 @@ pub fn parse_alive_ru_with_en_digits(raw_ru: &str, raw_en: &str) -> Option<u8> {
 
     // If Russian OCR already parsed pure ASCII digits right before "В ЖИВЫХ" (e.g. "59 В ЖИВЫХ"),
     // prefer that directly so an adjacent EN kill counter ("4 YBITO B XVIBblX") cannot override it.
-    let ru_has_pure_ascii_digits = prefix
+    let mut prefix_tokens = prefix
         .split_whitespace()
-        .rev()
-        .find(|t| {
-            let c = t.trim_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '-' | '_'));
-            !c.is_empty() && c != "В" && c != "B"
-        })
-        .is_some_and(|tok| {
-            let clean = tok.trim_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '-' | '_'));
-            let digit_part = clean.strip_suffix('В').unwrap_or(clean);
-            !digit_part.is_empty() && digit_part.bytes().all(|b| b.is_ascii_digit())
-        });
+        .map(|t| t.trim_matches(|ch: char| matches!(ch, '.' | ',' | ':' | ';' | '-' | '_')))
+        .filter(|c| !c.is_empty());
+    let mut last_tok = prefix_tokens.next_back();
+    let mut had_v = has_v_prefix;
+    if !had_v && matches!(last_tok, Some("В" | "B")) {
+        had_v = true;
+        last_tok = prefix_tokens.next_back();
+    }
+    let prev_tok = prefix_tokens.next_back();
+    let ru_has_pure_ascii_digits = last_tok.is_some_and(|clean| {
+        let digit_part = if !had_v {
+            clean
+                .strip_suffix('В')
+                .or_else(|| clean.strip_suffix('B'))
+                .unwrap_or(clean)
+        } else {
+            clean
+        };
+        if digit_part.is_empty() || !digit_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if (digit_part.len() == 1 || digit_part == "00")
+            && prev_tok.is_some_and(|prev| {
+                prev.chars().count() == 1 && !prev.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            return false;
+        }
+        true
+    });
     if ru_has_pure_ascii_digits {
         if let Some(v) = parse_alive_text(raw_ru) {
             return Some(v);
@@ -1886,11 +1992,30 @@ pub fn parse_alive_ru_with_en_digits(raw_ru: &str, raw_en: &str) -> Option<u8> {
 
 fn extract_leading_ascii_alive(raw_en: &str) -> Option<u8> {
     let mut digits = String::new();
-    let mut tokens = raw_en.split_whitespace();
-    while let Some(tok) = tokens.next() {
-        let clean = tok.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'));
-        if clean.is_empty() {
-            continue;
+    let mut tokens = raw_en
+        .split_whitespace()
+        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_')))
+        .filter(|c| !c.is_empty())
+        .peekable();
+    while let Some(clean) = tokens.next() {
+        // When EN OCR reads Cyrillic preposition 'В' as '8' immediately before the garbled
+        // "ЖИВЫХ" word (e.g. "6 8 XVIBblX" for "б В ЖИВЫХ"), treat "8" as the separator.
+        if !digits.is_empty() && clean == "8" {
+            if let Some(&next_tok) = tokens.peek() {
+                let nu = next_tok.to_ascii_uppercase();
+                let next_is_digit_or_sep = next_tok.bytes().all(|b| b.is_ascii_digit())
+                    || nu == "B"
+                    || matches!(nu.as_str(), "ALIVE" | "ALIV" | "LIVE" | "AUVE");
+                if !next_is_digit_or_sep {
+                    let rest: Vec<&str> = tokens.collect();
+                    if rest.iter().any(|p| p.bytes().all(|b| b.is_ascii_digit()))
+                        || rest.iter().skip(1).any(|p| p.eq_ignore_ascii_case("B"))
+                    {
+                        return None;
+                    }
+                    break;
+                }
+            }
         }
         // Only accept strictly ASCII digits / unambiguous ASCII digit lookalikes (never 'B', which is Cyrillic 'В'!)
         let mut tok_digits = String::new();
@@ -1912,8 +2037,14 @@ fn extract_leading_ascii_alive(raw_en: &str) -> Option<u8> {
             digits.push_str(&tok_digits);
         } else {
             let rest: Vec<&str> = tokens.collect();
-            if clean.bytes().any(|b| b.is_ascii_digit())
-                || rest.iter().any(|part| part.bytes().any(|b| b.is_ascii_digit()))
+            let clean_has_non_label_digits = clean.bytes().all(|b| b.is_ascii_digit())
+                || (!digits.is_empty()
+                    && clean.bytes().any(|b| b.is_ascii_digit())
+                    && !rest.is_empty())
+                || (digits.is_empty() && clean.bytes().any(|b| b.is_ascii_digit()));
+            if all_ok
+                || clean_has_non_label_digits
+                || rest.iter().any(|part| part.bytes().all(|b| b.is_ascii_digit()))
             {
                 return None;
             }
@@ -1923,12 +2054,9 @@ fn extract_leading_ascii_alive(raw_en: &str) -> Option<u8> {
             if !digits.is_empty()
                 && !rest.is_empty()
                 && first_upper != "B"
-                && first_upper != "8"
                 && !matches!(first_upper.as_str(), "ALIVE" | "ALIV" | "LIVE" | "AUVE")
                 && rest.iter().any(|part| {
-                    let u = part
-                        .trim_matches(|c: char| matches!(c, '.' | ',' | ':' | ';' | '-' | '_'))
-                        .to_ascii_uppercase();
+                    let u = part.to_ascii_uppercase();
                     u == "B" || u.contains("XV") || u.contains("IB") || u.contains("IV")
                 })
             {
@@ -1973,10 +2101,20 @@ pub fn parse_alive_text(raw: &str) -> Option<u8> {
         .filter(|t| !t.is_empty())
         .collect();
 
-    // If keyword matched "ЖИВЫХ"/"ЖМВ" without "В ", strip a trailing standalone preposition "В"/"B"
-    // so occluded fragments like "В ЖМВ" or "B ЖИВЫХ" never fabricate Some(8) (while "В В ЖМВ" keeps "8").
-    if strip_standalone_v && matches!(tokens.last().copied(), Some("В" | "B")) {
-        tokens.pop();
+    // If keyword matched "ЖИВЫХ"/"ЖМВ"/"ХИВЫ" without "В ", strip a trailing standalone
+    // or glued preposition "В"/"B" (e.g. "В ЖМВ", "5В ЖМВ", "59B ХИВЫ") so it never
+    // fabricates or appends an extra '8' digit.
+    if strip_standalone_v {
+        if matches!(tokens.last().copied(), Some("В" | "B")) {
+            tokens.pop();
+        } else if let Some(last) = tokens.last_mut() {
+            if let Some(stripped) = last.strip_suffix('В').or_else(|| last.strip_suffix('B')) {
+                if !stripped.is_empty() && stripped.chars().all(|c| map_alive_digit_char(c).is_some())
+                {
+                    *last = stripped;
+                }
+            }
+        }
     }
 
     let mut rev_chunks: Vec<String> = Vec::new();
@@ -2463,55 +2601,71 @@ fn badge_color_bonus(rgb: &[u8], w: usize, bx: usize, by: usize, bw: usize, bh: 
     }
 }
 
-/// Searches immediately left of the status/headshot icon for a weapon or cause silhouette.
-fn strip_has_cyan_ink(rgb: &[u8], w: usize, x0: usize, x1: usize, row_y0: usize, min_px: usize) -> bool {
+/// Detects bright cyan killfeed ink (own-team kills) by distinct x-column count so a single
+/// 16-22px cyan/teal enemy badge can never falsely trigger full-row cyan detection.
+fn strip_has_cyan_ink(
+    rgb: &[u8],
+    w: usize,
+    x0: usize,
+    x1: usize,
+    row_y0: usize,
+    min_cols: usize,
+) -> bool {
     let x1 = x1.min(w);
     if x1 <= x0 {
         return false;
     }
-    let mut cyan_px = 0usize;
-    for y in 0..16 {
-        let row = (row_y0 + y) * w;
-        for x in x0..x1 {
-            let p = (row + x) * 3;
+    let mut cols = 0usize;
+    for x in x0..x1 {
+        let mut hit = false;
+        for y in 0..16 {
+            let p = ((row_y0 + y) * w + x) * 3;
             let (r, g, b) = (rgb[p], rgb[p + 1], rgb[p + 2]);
             if g > 195 && b > 205 && (b as i32 - r as i32) > 45 && (g as i32 - r as i32) > 35 {
-                cyan_px += 1;
-                if cyan_px >= min_px {
-                    return true;
-                }
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            cols += 1;
+            if cols >= min_cols {
+                return true;
             }
         }
     }
     false
 }
 
-/// Detects PUBG's dimmed teal/cyan ink on own-team knock rows using the sky/grass/sand-immune
-/// teal opponent metric `min(G,B) - R - 0.8*|G-B|`.
+/// Detects PUBG's dimmed teal/cyan ink on own-team knock rows by distinct x-column count using
+/// the sky/grass/sand-immune teal opponent metric `min(G,B) - R - 0.8*|G-B|`.
 fn strip_has_dim_cyan_ink(
     rgb: &[u8],
     w: usize,
     x0: usize,
     x1: usize,
     row_y0: usize,
-    min_px: usize,
+    min_cols: usize,
 ) -> bool {
     let x1 = x1.min(w);
     if x1 <= x0 {
         return false;
     }
-    let mut cyan_px = 0usize;
-    for y in 0..16 {
-        let row = (row_y0 + y) * w;
-        for x in x0..x1 {
-            let p = (row + x) * 3;
+    let mut cols = 0usize;
+    for x in x0..x1 {
+        let mut hit = false;
+        for y in 0..16 {
+            let p = ((row_y0 + y) * w + x) * 3;
             let (r, g, b) = (rgb[p] as i32, rgb[p + 1] as i32, rgb[p + 2] as i32);
             let teal = g.min(b) - r - ((g - b).abs() * 4) / 5;
             if g >= 68 && b >= 70 && teal >= 16 {
-                cyan_px += 1;
-                if cyan_px >= min_px {
-                    return true;
-                }
+                hit = true;
+                break;
+            }
+        }
+        if hit {
+            cols += 1;
+            if cols >= min_cols {
+                return true;
             }
         }
     }
@@ -3087,26 +3241,28 @@ mod tests {
 
         // 1. Two identical clean samples freeze immediately with consensus_verified=true
         let s1 = make_sample("AlphaOne", "SagexTV");
-        let mut fast = SigCacheEntry::from_sample(1, &s1);
+        let mut fast = SigCacheEntry::from_sample(1, 1000, &s1);
         assert!(!fast.frozen);
-        let r2 = fast.record_sample(2, &s1, true);
+        let r2 = fast.record_sample(2, 1250, &s1, true);
         assert!(fast.frozen);
         assert!(r2.consensus_verified);
         assert_eq!(r2.victim_name, "SagexTV");
 
-        // 2. Disagreeing samples run a 3rd tie-breaker and resolve per-char consensus
+        // 2. Disagreeing samples pass fresh reads to tracker (never dropping jitter) and resolve per-char consensus on frame 3
         let d1 = make_sample("AlphaOne", "SaqexTV");
         let d2 = make_sample("AlphaOne", "SagekTV");
         let d3 = make_sample("AlphaOne", "SagexTv");
-        let mut vote = SigCacheEntry::from_sample(1, &d1);
+        let mut vote = SigCacheEntry::from_sample(1, 1000, &d1);
         assert!(!vote.frozen);
-        let after2 = vote.record_sample(2, &d2, true);
+        let after2 = vote.record_sample(2, 1250, &d2, true);
         assert!(!vote.frozen);
+        assert!(!after2.cached_attack);
         assert!(!after2.consensus_verified);
-        let after3 = vote.record_sample(3, &d3, true);
+        assert_eq!(after2.victim_name, "SagekTV");
+        let after3 = vote.record_sample(3, 1500, &d3, true);
         assert!(!vote.frozen);
-        assert!(after3.cached_attack);
-        assert!(!after3.consensus_verified);
+        assert!(!after3.cached_attack);
+        assert!(after3.consensus_verified);
         assert_eq!(after3.victim_name, "SagexTV");
 
         // 3. Disagreeing attacker_team on frame 1 must not freeze frame 1's wrong badge
@@ -3114,11 +3270,11 @@ mod tests {
         wrong_badge.attacker_team = Some(10);
         let mut right_badge = make_sample("AlphaOne", "SagexTV");
         right_badge.attacker_team = Some(18);
-        let mut team_vote = SigCacheEntry::from_sample(1, &wrong_badge);
-        let t2 = team_vote.record_sample(2, &right_badge, true);
+        let mut team_vote = SigCacheEntry::from_sample(1, 1000, &wrong_badge);
+        let t2 = team_vote.record_sample(2, 1250, &right_badge, true);
         assert!(!team_vote.frozen);
         assert_eq!(t2.attacker_team, Some(18));
-        let t3 = team_vote.record_sample(3, &right_badge, true);
+        let t3 = team_vote.record_sample(3, 1500, &right_badge, true);
         assert!(team_vote.frozen);
         assert_eq!(t3.attacker_team, Some(18));
     }
@@ -3192,8 +3348,8 @@ mod tests {
         bluezone.is_cause_only = true;
 
         // A zone reading cannot repeat a cached attacker.
-        let mut entry = SigCacheEntry::from_sample(1, &base_pvp);
-        let merged = entry.record_sample(2, &bluezone, false);
+        let mut entry = SigCacheEntry::from_sample(1, 1000, &base_pvp);
+        let merged = entry.record_sample(2, 1250, &bluezone, false);
         assert!(merged.is_cause_only && merged.independent_read());
         assert_eq!(merged.attacker_team, None);
         let mut flow = crate::tracker::MatchTracker::new(1);
@@ -3204,7 +3360,7 @@ mod tests {
         flow.ingest_frame(std::slice::from_ref(&base_pvp), 1000);
         flow.ingest_frame(&[merged], 1250);
         assert!(flow.events.is_empty());
-        flow.ingest_frame(&[entry.record_sample(3, &bluezone, true)], 1500);
+        flow.ingest_frame(&[entry.record_sample(3, 1500, &bluezone, true)], 1500);
         let snapshot = |t: &crate::tracker::MatchTracker| t.snapshot(
             "monitor", "active", "", false, None, 0, 0, "", "", Default::default(),
             false, 0, 0, false, &[], 0, 0, &Default::default(), 2500,
@@ -3216,7 +3372,7 @@ mod tests {
         assert_eq!(zone_record.events[0].weapon_name.as_deref(), Some("Bluezone"));
         assert_eq!(serde_json::to_value(&live.enemy_evidence).unwrap()["sightings"], serde_json::json!([]));
         for (seq, at) in [(4, 1750), (5, 2000)] {
-            flow.ingest_frame(&[entry.record_sample(seq, &base_pvp, true)], at);
+            flow.ingest_frame(&[entry.record_sample(seq, at, &base_pvp, true)], at);
         }
         let live = snapshot(&flow);
         // Cross the real serialization boundary, including the fields skipped by serde.
@@ -3235,29 +3391,31 @@ mod tests {
         assert_eq!(merged.events[0].attacker_team, Some(12));
         assert_eq!(merged.events[0].weapon_name.as_deref(), Some("M416"));
 
-        let mut initial_zone = SigCacheEntry::from_sample(1, &bluezone);
-        let corrected = initial_zone.record_sample(2, &base_pvp, true);
+        let mut initial_zone = SigCacheEntry::from_sample(1, 1000, &bluezone);
+        let corrected = initial_zone.record_sample(2, 1250, &base_pvp, true);
         assert!(!corrected.is_cause_only);
         assert_eq!(corrected.attacker_team, Some(12));
-        assert!(initial_zone.record_sample(3, &bluezone, true).is_cause_only);
+        assert!(initial_zone.record_sample(3, 1500, &bluezone, true).is_cause_only);
 
-        // The second sample has the same names but no weapon. The displayed
-        // consensus may remember M416, but it cannot overturn a saved zone.
-        let mut cache = SigCacheEntry::from_sample(1, &base_pvp);
+        // The second sample has the same names but no weapon. It must not inject
+        // cached M416 to overturn a saved zone, yet still passes its fresh read.
+        let mut cache = SigCacheEntry::from_sample(1, 1500, &base_pvp);
         let mut missing = base_pvp.clone();
         missing.weapon_name = None;
-        let cached = cache.record_sample(2, &missing, true);
+        let fresh_missing = cache.record_sample(2, 1750, &missing, true);
         assert!(!cache.frozen);
+        assert_eq!(fresh_missing.weapon_name, None);
+        assert!(!fresh_missing.clean_player_attack());
         let mut t = crate::tracker::MatchTracker::new(2);
         for at in [1000, 1250] {
             t.ingest_frame(std::slice::from_ref(&bluezone), at);
         }
         t.ingest_frame(std::slice::from_ref(&base_pvp), 1500);
-        t.ingest_frame(&[cached], 1750);
+        t.ingest_frame(&[fresh_missing], 1750);
         assert_eq!(t.events[0].weapon_name.as_deref(), Some("Bluezone"));
-        t.ingest_frame(&[cache.record_sample(3, &base_pvp, true)], 2000);
+        t.ingest_frame(&[cache.record_sample(3, 2000, &base_pvp, true)], 2000);
         assert!(!cache.frozen);
-        t.ingest_frame(&[cache.record_sample(4, &base_pvp, true)], 2250);
+        t.ingest_frame(&[cache.record_sample(4, 2250, &base_pvp, true)], 2250);
         assert!(cache.frozen);
         assert_eq!(t.events[0].attacker_team, Some(12));
 
@@ -3280,30 +3438,33 @@ mod tests {
         let (_, cacheable) = compute_row_signature(25, &st, &sky, &sky, 200, 180);
         assert!(!cacheable);
 
-        // Non-weapon cached_attack (attacker_name missing on frame 2) must defer freeze and set cached_attack
+        // Missing attacker_name on frame 2 must not leak cached attacker_name and must defer freeze
         let mut p_full = base_pvp.clone();
         p_full.weapon_name = None;
         let mut p_no_atk = p_full.clone();
         p_no_atk.attacker_name = None;
-        let mut recheck = SigCacheEntry::from_sample(1, &p_full);
-        let out2 = recheck.record_sample(2, &p_no_atk, false);
+        let mut recheck = SigCacheEntry::from_sample(1, 1000, &p_full);
+        let out2 = recheck.record_sample(2, 1250, &p_no_atk, false);
         assert!(!recheck.frozen);
-        assert!(out2.cached_attack);
-        let out3 = recheck.record_sample(3, &p_full, true);
+        assert_eq!(out2.attacker_name, None);
+        assert!(!out2.clean_player_attack());
+        let out3 = recheck.record_sample(3, 1500, &p_full, true);
         assert!(!recheck.frozen);
         assert!(!out3.cached_attack);
 
-        let mut late = SigCacheEntry::from_sample(1, &base_pvp);
+        let mut late = SigCacheEntry::from_sample(1, 1000, &base_pvp);
         let mut typo = base_pvp.clone();
         typo.victim_name = "BravoTwa".into();
-        late.record_sample(2, &typo, true);
+        late.record_sample(2, 1250, &typo, true);
         let mut incomplete = base_pvp.clone();
         incomplete.attacker_name = None;
-        assert!(late.record_sample(3, &incomplete, false).cached_attack);
+        let out3_inc = late.record_sample(3, 1500, &incomplete, false);
+        assert_eq!(out3_inc.attacker_name, None);
+        assert!(!out3_inc.clean_player_attack());
         assert!(!late.frozen);
-        late.record_sample(4, &base_pvp, true);
+        late.record_sample(4, 1750, &base_pvp, true);
         assert!(!late.frozen);
-        late.record_sample(5, &base_pvp, true);
+        late.record_sample(5, 2000, &base_pvp, true);
         assert!(late.frozen);
 
         // 3 mutually disagreeing reads must NOT set consensus_verified or freeze on frame 3
@@ -3313,10 +3474,118 @@ mod tests {
         v2.victim_name = "BravoTwo".into();
         let mut v3 = base_pvp.clone();
         v3.victim_name = "Charlie3".into();
-        let mut no_agree = SigCacheEntry::from_sample(1, &v1);
-        let _ = no_agree.record_sample(2, &v2, true);
-        let r3 = no_agree.record_sample(3, &v3, true);
+        let mut no_agree = SigCacheEntry::from_sample(1, 1000, &v1);
+        let _ = no_agree.record_sample(2, 1250, &v2, true);
+        let r3 = no_agree.record_sample(3, 1500, &v3, true);
         assert!(!no_agree.frozen);
         assert!(!r3.consensus_verified);
+    }
+
+    #[test]
+    fn regression_v0981_ru_alive_killed_and_sig_cache_sync() {
+        // 1) Glued Cyrillic 'В' / Latin 'B' before OCR-glitched RU alive keywords must not become '8'
+        assert_eq!(parse_alive_ru_with_en_digits("5В ЖМВ", "5 B XMBLX"), Some(5));
+        assert_eq!(parse_alive_ru_with_en_digits("5B ХИВЫ", "5 B XIBY"), Some(5));
+        assert_eq!(parse_alive_ru_with_en_digits("59В ЖМВ", "59 B XMBLX"), Some(59));
+        assert_eq!(parse_alive_text("5В ЖМВ"), Some(5));
+        assert_eq!(parse_alive_text("В В ЖМВ"), Some(8));
+        assert_eq!(parse_alive_text("В ЖМВ"), None);
+
+        // 2) parse_killed_ru_with_en_digits preserves pure RU digits, combines split EN digits,
+        // and tolerates Cyrillic-to-digit OCR swaps inside "УБИТО" ("Y6ITO", "YBIT0")
+        assert_eq!(parse_killed_ru_with_en_digits("12 УБИТО", "1 2 YBITO"), Some(12));
+        assert_eq!(parse_killed_ru_with_en_digits("УБИТО", "I YBITO"), None);
+        assert_eq!(parse_killed_ru_with_en_digits("Б УБИТО", "6 YBITO"), Some(6));
+        assert_eq!(parse_killed_ru_with_en_digits("1 Б УБИТО", "1 6 Y6ITO"), Some(16));
+        assert_eq!(parse_alive_ru_with_en_digits("5B В ЖИВЫХ", "56 B XVIBblX"), Some(56));
+        assert_eq!(parse_alive_ru_with_en_digits("5B В. ЖИВЫХ", "56 B XVIBblX"), Some(56));
+
+        // 2b) v0.9.84: EN '8' for Cyrillic 'В', embedded digits inside garbled "ЖИВЫХ",
+        // overflow lookalikes, and split corrupted tens digit in RU OCR
+        assert_eq!(parse_alive_ru_with_en_digits("б В ЖИВЫХ", "6 8 XVIBblX"), Some(6));
+        assert_eq!(parse_alive_ru_with_en_digits("З В ЖИВЫХ", "3 8 XVIBblX"), Some(3));
+        assert_eq!(parse_alive_ru_with_en_digits("Ч В ЖИВЫХ", "4 8 XVIBblX"), Some(4));
+        assert_eq!(parse_alive_ru_with_en_digits("В В ЖИВЫХ", "8 8 XVIBblX"), Some(8));
+        assert_eq!(parse_alive_ru_with_en_digits("б8 В ЖИВЫХ", "6 8 B XVIBblX"), Some(68));
+        assert_eq!(parse_alive_ru_with_en_digits("бА В ЖИВЫХ", "64 B XVIBb1X"), Some(64));
+        assert_eq!(parse_alive_ru_with_en_digits("бА В ЖИВЫХ", "64 B X8IBblX"), Some(64));
+        assert_eq!(parse_alive_ru_with_en_digits("бА В ЖИВЫХ", "I O O I"), None);
+        assert_eq!(parse_alive_ru_with_en_digits("Г 4 В ЖИВЫХ", "74 B XVIBblX"), Some(74));
+        assert_eq!(parse_alive_ru_with_en_digits("б 4 В ЖИВЫХ", "54 B XVIBblX"), Some(54));
+
+        // 2c) Single 18px teal enemy badge must NOT trigger row-level cyan detectors (min_cols=24)
+        let bw = 200usize;
+        let mut badge_only = vec![120u8; bw * 16 * 3];
+        for y in 1..15 {
+            for x in 40..58 {
+                let p = (y * bw + x) * 3;
+                badge_only[p..p + 3].copy_from_slice(&[9, 154, 142]);
+            }
+        }
+        assert!(!strip_has_dim_cyan_ink(&badge_only, bw, 0, bw, 0, 24));
+        for y in 1..15 {
+            for x in 40..58 {
+                let p = (y * bw + x) * 3;
+                badge_only[p..p + 3].copy_from_slice(&[20, 230, 235]);
+            }
+        }
+        assert!(!strip_has_cyan_ink(&badge_only, bw, 0, bw, 0, 24));
+        for y in 1..15 {
+            for x in 40..58 {
+                let p = (y * bw + x) * 3;
+                badge_only[p..p + 3].copy_from_slice(&[215, 72, 48]);
+            }
+        }
+        assert!(!strip_has_dim_red_ink(&badge_only, bw, 0, bw, 0, 24));
+
+        // 3) SigCacheEntry + MatchTracker: 1-char OCR jitter and weapon drop must still confirm kills
+        let make = |vic: &str, weap: Option<&str>| ParsedRow {
+            row_slot: 0,
+            attacker_color: Some([10, 20, 30]),
+            victim_color: [40, 50, 60],
+            attacker_team: Some(11),
+            attacker_name: Some("AlphaOne".into()),
+            victim_team: 22,
+            victim_name: vic.into(),
+            action: StatusKind::Kill,
+            headshot: false,
+            weapon_name: weap.map(str::to_string),
+            weapon_icon: None,
+            weapon_score: if weap.is_some() { 0.85 } else { 0.0 },
+            is_cause_only: false,
+            attacker_width_px: 64,
+            victim_width_px: 58,
+            consensus_verified: false,
+            cached_attack: false,
+        };
+        let mut tracker = crate::tracker::MatchTracker::new(2);
+        let d1 = make("SaqexTV", Some("M416"));
+        let d2 = make("SagekTV", Some("M416"));
+        let d3 = make("SagexTv", Some("M416"));
+        let mut cache = SigCacheEntry::from_sample(1, 1000, &d1);
+        tracker.ingest_frame(std::slice::from_ref(&d1), 1000);
+        let r2 = cache.record_sample(2, 1250, &d2, true);
+        tracker.ingest_frame(&[r2], 1250);
+        assert_eq!(tracker.events.len(), 1, "OCR jitter on frame 2 must not drop kill");
+        let r3 = cache.record_sample(3, 1500, &d3, true);
+        tracker.ingest_frame(&[r3], 1500);
+        assert_eq!(tracker.events[0].victim_name, "SagexTV");
+
+        // 4) Wall-clock gap > ROW_GAP_MS invalidates sig_cache freshness even at age == 1
+        assert!(cache.is_fresh(4, 2000));
+        assert!(!cache.is_fresh(4, 1500 + crate::tracker::ROW_GAP_MS + 100));
+
+        // 5) Headshot without weapon (required_hits == 4) with 1 typo frame must NOT freeze early
+        let mut hs = make("BravoTwo", None);
+        hs.headshot = true;
+        let mut hs_typo = hs.clone();
+        hs_typo.victim_name = "BravoTwa".into();
+        let mut hs_cache = SigCacheEntry::from_sample(1, 1000, &hs);
+        let mut t_hs = crate::tracker::MatchTracker::new(2);
+        t_hs.ingest_frame(std::slice::from_ref(&hs), 1000);
+        t_hs.ingest_frame(&[hs_cache.record_sample(2, 1250, &hs_typo, true)], 1250);
+        t_hs.ingest_frame(&[hs_cache.record_sample(3, 1500, &hs, true)], 1500);
+        t_hs.ingest_frame(&[hs_cache.record_sample(4, 1750, &hs, true)], 1750);
+        assert_eq!(t_hs.events.len(), 1, "headshot without weapon must confirm on frame 4");
     }
 }

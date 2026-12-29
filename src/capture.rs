@@ -963,38 +963,43 @@ fn clamp_rect(screen_w: u32, screen_h: u32, rx: u32, ry: u32, rw: u32, rh: u32) 
     (rx, ry, rw, rh)
 }
 
-/// Computes the combined ALIVE + killfeed ROI rect proportionally (matches 1320, 16, 600, 264 at 1920x1080).
+/// Computes the combined ALIVE + killfeed ROI rect using uniform HUD scale anchored top-right
+/// (matches 1320, 16, 600, 264 at 1920x1080 and preserves aspect on native 21:9/32:9/16:10).
 pub fn compute_roi_rect(screen_w: u32, screen_h: u32, letterbox_16_9: bool) -> (u32, u32, u32, u32) {
     let (vx, vy, vw, vh) = viewport_16_9(screen_w, screen_h, letterbox_16_9);
-    let rx = (vx + vw * (1320.0 / 1920.0)).round() as u32;
-    let ry = (vy + vh * (16.0 / 1080.0)).round() as u32;
-    let rw = (vw * (600.0 / 1920.0)).round() as u32;
-    let rh = (vh * (264.0 / 1080.0)).round() as u32;
+    let s = (vw / 1920.0).min(vh / 1080.0);
+    let rw = (600.0 * s).round() as u32;
+    let rh = (264.0 * s).round() as u32;
+    let rx = (vx + vw - 600.0 * s).round() as u32;
+    let ry = (vy + 16.0 * s).round() as u32;
     clamp_rect(screen_w, screen_h, rx, ry, rw, rh)
 }
 
-/// Computes the bottom-left squad roster HUD rect proportionally (matches 0, 860, 360, 220 at 1920x1080).
+/// Computes the bottom-left squad roster HUD rect using uniform HUD scale anchored bottom-left
+/// (matches 0, 860, 360, 220 at 1920x1080).
 pub fn compute_hud_rect(screen_w: u32, screen_h: u32, letterbox_16_9: bool) -> (u32, u32, u32, u32) {
     let (vx, vy, vw, vh) = viewport_16_9(screen_w, screen_h, letterbox_16_9);
-    let rx = (vx + vw * (0.0 / 1920.0)).round() as u32;
-    let ry = (vy + vh * (860.0 / 1080.0)).round() as u32;
-    let rw = (vw * (360.0 / 1920.0)).round() as u32;
-    let rh = (vh * (220.0 / 1080.0)).round() as u32;
+    let s = (vw / 1920.0).min(vh / 1080.0);
+    let rw = (360.0 * s).round() as u32;
+    let rh = (220.0 * s).round() as u32;
+    let rx = vx.round() as u32;
+    let ry = (vy + vh - 220.0 * s).round() as u32;
     clamp_rect(screen_w, screen_h, rx, ry, rw, rh)
 }
 
 /// Computes the bottom-right watermark rect strictly BELOW the minimap (`<Nick> - <Version> - <six-character alphanumeric MatchID>`),
-/// calibrated to x=1480, y=1050, 430x24 at 1920x1080 (minimap ends at y=1049; text sits at y=1055..1067).
+/// calibrated to x=1480, y=1050, 430x24 at 1920x1080 and anchored bottom-right with uniform HUD scale.
 pub fn compute_match_id_rect(
     screen_w: u32,
     screen_h: u32,
     letterbox_16_9: bool,
 ) -> (u32, u32, u32, u32) {
     let (vx, vy, vw, vh) = viewport_16_9(screen_w, screen_h, letterbox_16_9);
-    let rx = (vx + vw * (1480.0 / 1920.0)).round() as u32;
-    let ry = (vy + vh * (1050.0 / 1080.0)).round() as u32;
-    let rw = (vw * (430.0 / 1920.0)).round() as u32;
-    let rh = (vh * (24.0 / 1080.0)).round() as u32;
+    let s = (vw / 1920.0).min(vh / 1080.0);
+    let rw = (430.0 * s).round() as u32;
+    let rh = (24.0 * s).round() as u32;
+    let rx = (vx + vw - 440.0 * s).round() as u32;
+    let ry = (vy + vh - 30.0 * s).round() as u32;
     clamp_rect(screen_w, screen_h, rx, ry, rw, rh)
 }
 
@@ -1090,7 +1095,9 @@ impl VideoCapturer {
                 .to_string()
         })?;
 
-        let vf = format!("fps={fps},scale=1920:1080,crop={ROI_W}:{FULL_ROI_H}:1320:16");
+        let vf = format!(
+            "fps={fps},crop=w=max(1\\,round({ROI_W}*min(iw/1920\\,ih/1080))):h=max(1\\,round({FULL_ROI_H}*min(iw/1920\\,ih/1080))):x=max(0\\,iw-out_w):y=round(16*min(iw/1920\\,ih/1080)):exact=1,scale={ROI_W}:{FULL_ROI_H}"
+        );
         #[cfg(windows)]
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1179,8 +1186,8 @@ fn safe_local_video_arg(video_path: &Path) -> Option<PathBuf> {
 fn probe_video_crop(
     video_path: &Path,
     at_sec: u64,
-    crop_x: usize,
-    crop_y: usize,
+    x_expr: &str,
+    y_expr: &str,
     w: usize,
     h: usize,
 ) -> Option<RoiFrame> {
@@ -1209,7 +1216,9 @@ fn probe_video_crop(
             "-frames:v",
             "1",
             "-vf",
-            &format!("scale=1920:1080,crop={w}:{h}:{crop_x}:{crop_y}"),
+            &format!(
+                "crop=w=max(1\\,round({w}*min(iw/1920\\,ih/1080))):h=max(1\\,round({h}*min(iw/1920\\,ih/1080))):x={x_expr}:y={y_expr}:exact=1,scale={w}:{h}"
+            ),
             "-f",
             "rawvideo",
             "-pix_fmt",
@@ -1236,12 +1245,26 @@ fn probe_video_crop(
 
 /// Fast one-shot ffmpeg extraction of the 360x220 bottom-left squad HUD at a given timestamp.
 pub fn probe_video_squad_hud(video_path: &Path, at_sec: u64) -> Option<RoiFrame> {
-    probe_video_crop(video_path, at_sec, 0, 860, HUD_W, HUD_H)
+    probe_video_crop(
+        video_path,
+        at_sec,
+        "0",
+        "max(0\\,ih-out_h)",
+        HUD_W,
+        HUD_H,
+    )
 }
 
 /// Fast one-shot ffmpeg extraction of the 430x24 bottom-right Match ID watermark strictly below the minimap.
 pub fn probe_video_match_id(video_path: &Path, at_sec: u64) -> Option<RoiFrame> {
-    probe_video_crop(video_path, at_sec, 1480, 1050, MATCH_ID_W, MATCH_ID_H)
+    probe_video_crop(
+        video_path,
+        at_sec,
+        "max(0\\,iw-round(440*min(iw/1920\\,ih/1080)))",
+        "max(0\\,ih-round(30*min(iw/1920\\,ih/1080)))",
+        MATCH_ID_W,
+        MATCH_ID_H,
+    )
 }
 
 impl Drop for VideoCapturer {
@@ -1308,6 +1331,13 @@ mod tests {
         let (_, ry1610, _, _) = compute_roi_rect(1920, 1200, true);
         // 16:9 height inside 1920 width is 1080, centered at vy = 60 -> 60 + 16 = 76
         assert_eq!(ry1610, 76);
+
+        // Native fullscreen ultrawide (21:9, 32:9) and 16:10 preserve uniform HUD aspect and anchor to corners
+        assert_eq!(compute_roi_rect(3440, 1440, false), (2640, 21, 800, 352));
+        assert_eq!(compute_hud_rect(3440, 1440, false), (0, 1147, 480, 293));
+        assert_eq!(compute_match_id_rect(3440, 1440, false), (2853, 1400, 573, 32));
+        assert_eq!(compute_roi_rect(5120, 1440, false), (4320, 21, 800, 352));
+        assert_eq!(compute_hud_rect(1920, 1200, false), (0, 980, 360, 220));
     }
 
     #[test]
