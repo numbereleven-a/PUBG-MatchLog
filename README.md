@@ -12,10 +12,6 @@ A portable Windows utility (Rust + WebView2) — an external visual reader and m
 > - Computer vision and OCR **can make mistakes** (especially on compressed streams, bright/busy backgrounds, or long/complex nicknames);
 > - Recognition has been primarily **tested on the English PUBG client interface** (`ALIVE`, `KILLED`). Russian HUD counters (`В ЖИВЫХ`, `УБИТО`) are also supported when the Windows `ru` OCR language pack is installed, while the English game interface is the main tested target.
 
-## Download
-
-[![release](https://img.shields.io/github/v/release/numbereleven-a/PUBG-MatchLog)](https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest) [![downloads](https://img.shields.io/github/downloads/numbereleven-a/PUBG-MatchLog/total)](https://github.com/numbereleven-a/PUBG-MatchLog/releases)
-
 **[Download for Windows x64](https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest)** · [Installation & Updating](#installation--updating) · [Nicknames & Alerts](#nicknames--alerts)
 
 ![PUBG-MatchLog interface](docs/screenshot.jpg)
@@ -203,3 +199,7 @@ UQCPR4mSZ_FgQ54Ng-0pHg8ZuBA3OtPQFccw9CKCyFGWBPFU
 ~~~
 
 Thank you for your support!
+
+## Download
+
+[![release](https://img.shields.io/github/v/release/numbereleven-a/PUBG-MatchLog)](https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest) [![downloads](https://img.shields.io/github/downloads/numbereleven-a/PUBG-MatchLog/total)](https://github.com/numbereleven-a/PUBG-MatchLog/releases)
