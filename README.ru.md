@@ -12,6 +12,10 @@
 > - компьютерное зрение и OCR **могут ошибаться** (особенно на сжатых трансляциях, светлом/пестром фоне, длинных или сложных никах);
 > - программа в основном **тестировалась на английском интерфейсе PUBG** (английский клиент игры и английские трансляции); русские надписи счётчиков (`В ЖИВЫХ`, `УБИТО`) также поддерживаются при установленном языковом пакете Windows OCR `ru`, но английский интерфейс игры является основным и наиболее проверенным.
 
+## Скачать
+
+[![release](https://img.shields.io/github/v/release/numbereleven-a/PUBG-MatchLog)](https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest) [![downloads](https://img.shields.io/github/downloads/numbereleven-a/PUBG-MatchLog/total)](https://github.com/numbereleven-a/PUBG-MatchLog/releases)
+
 **[Скачать для Windows x64](https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest)** · [Установка и обновление](#установка-и-обновление) · [Словарь и оповещения](#словарь-и-оповещения)
 
 ![Интерфейс PUBG-MatchLog](docs/screenshot.jpg)
