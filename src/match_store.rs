@@ -634,7 +634,7 @@ fn infer_outcome(
             .count();
         let alive_now = cur_hud_alive.or(min_hud_alive);
         if let Some(ha) = alive_now {
-            if ha > 0 && known_alive > 0 && (ha as usize) <= known_alive {
+            if ha > 0 && known_alive > 0 && (ha as usize) == known_alive {
                 return "win".to_string();
             }
         }
@@ -722,7 +722,30 @@ fn read_manual_outcome(path: &Path) -> Option<String> {
 
 /// Collects candidate temporary `manual_<hhmmss>.json` paths written before Match ID was bound.
 pub fn temp_manual_archive_paths(archive_dir: &Path, tracker: &MatchTracker) -> Vec<PathBuf> {
+    if tracker.use_absolute_ts {
+        return Vec::new();
+    }
     manual_archive_paths(archive_dir, tracker.started_at_unix, tracker.pre_bind_started_unix)
+        .into_iter()
+        .filter(|p| is_owned_live_manual_temp(p, tracker.started_at_unix, tracker.pre_bind_started_unix))
+        .collect()
+}
+
+fn is_owned_live_manual_temp(
+    path: &Path,
+    started: Option<u64>,
+    pre_bind_started: Option<u64>,
+) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(rec) = parse_record(&raw) else {
+        return false;
+    };
+    !rec.from_video
+        && rec.match_id.starts_with("manual_")
+        && (started.is_some_and(|s| s > 0 && rec.started_at_unix == s)
+            || pre_bind_started.is_some_and(|s| s > 0 && rec.started_at_unix == s))
 }
 
 fn manual_archive_paths(
@@ -857,16 +880,20 @@ pub(crate) fn records_same_match(
     a_started.abs_diff(b_started) <= 6 * 3600
 }
 
-fn is_same_match_record(a: &MatchRecord, b: &MatchRecord) -> bool {
-    a.from_video == b.from_video
-        && a.match_id == b.match_id
-        && records_same_match(
-            &a.date,
-            a.started_at_unix,
-            &b.date,
-            b.started_at_unix,
-            &a.match_id,
-        )
+pub(crate) fn is_same_match_record(a: &MatchRecord, b: &MatchRecord) -> bool {
+    if a.from_video != b.from_video || a.match_id != b.match_id {
+        return false;
+    }
+    if a.from_video {
+        return a.date == b.date && a.started_at_unix == b.started_at_unix;
+    }
+    records_same_match(
+        &a.date,
+        a.started_at_unix,
+        &b.date,
+        b.started_at_unix,
+        &a.match_id,
+    )
 }
 
 pub fn save_existing_match_record(
@@ -1162,6 +1189,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
             combined.my_team_id = newer.my_team_id.or(older.my_team_id);
             combined.my_nick = newer.my_nick.clone().or_else(|| older.my_nick.clone());
             let mut tracker = MatchTracker::new(combined.team_size);
+            tracker.use_absolute_ts = combined.from_video;
             tracker.restore_from_record(&combined);
             if combined.my_nick.is_some() {
                 let extra_manual: Vec<String> = combined
@@ -1215,6 +1243,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
             }
         }
         let mut tracker = MatchTracker::new(newer.team_size);
+        tracker.use_absolute_ts = older.from_video && newer.from_video;
         tracker.restore_from_record(&delta);
         tracker.restore_from_record_with_locked(&base, Some(&locked_base));
         if tracker.primary_my_nick().is_some() {
@@ -1255,6 +1284,7 @@ pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchR
     if !earliest_date.is_empty() {
         record.date = earliest_date.to_string();
     }
+    record.from_video = older.from_video && newer.from_video;
     record.pre_bind_started_unix = newer.pre_bind_started_unix.or(older.pre_bind_started_unix);
     for (&tid, &rgb) in &older.team_colors {
         record.team_colors.entry(tid).or_insert(rgb);
@@ -1329,7 +1359,15 @@ fn write_match_record(
     let mut temp_paths: Vec<PathBuf> = if !record.from_video && !record.match_id.starts_with("manual_") {
         manual_archive_paths(archive_dir, Some(record.started_at_unix), record.pre_bind_started_unix)
             .into_iter()
-            .filter(|p| p != path && p.is_file())
+            .filter(|p| {
+                p != path
+                    && p.is_file()
+                    && is_owned_live_manual_temp(
+                        p,
+                        Some(record.started_at_unix),
+                        record.pre_bind_started_unix,
+                    )
+            })
             .collect()
     } else {
         Vec::new()
@@ -1518,11 +1556,12 @@ pub fn set_match_outcome(
     atomic_write_json(&path, &rec)
 }
 
-pub fn delete_match_record_with_start(
+pub fn delete_match_record_matching(
     archive_dir: &Path,
     date: &str,
     match_id: &str,
     known_started: Option<u64>,
+    known_from_video: Option<bool>,
 ) -> Result<(), String> {
     let Some(primary) = existing_match_record_path(archive_dir, date, match_id) else {
         return Ok(());
@@ -1534,24 +1573,42 @@ pub fn delete_match_record_with_start(
     } else {
         None
     };
-    let target_started = primary_rec
-        .as_ref()
-        .map(|r| r.started_at_unix)
+    let target_from_video = known_from_video.or_else(|| primary_rec.as_ref().map(|r| r.from_video));
+    let target_started = known_started
         .filter(|&s| s > 0)
-        .or_else(|| known_started.filter(|&s| s > 0))
+        .or_else(|| primary_rec.as_ref().map(|r| r.started_at_unix).filter(|&s| s > 0))
         .unwrap_or(0);
-    let target_from_video = primary_rec.as_ref().map(|r| r.from_video);
+
+    let matches_target = |cand: &MatchRecord| -> bool {
+        if cand.match_id != match_id {
+            return false;
+        }
+        if let Some(fv) = target_from_video {
+            if cand.from_video != fv {
+                return false;
+            }
+        }
+        if target_from_video == Some(true) || cand.from_video {
+            cand.date == date && (target_started == 0 || cand.started_at_unix == target_started)
+        } else if target_started > 0 {
+            records_same_match(date, target_started, &cand.date, cand.started_at_unix, match_id)
+        } else {
+            cand.date == date
+        }
+    };
 
     let mut to_delete: Vec<PathBuf> = Vec::new();
-    if primary.is_file() {
+    if primary.is_file() && primary_rec.as_ref().is_none_or(&matches_target) {
         to_delete.push(primary);
     }
     if target_started > 0 && !match_id.starts_with("manual_") {
         if let Some(safe_id) = sanitize_existing_id(match_id) {
             let mut extra = Vec::new();
-            for delta in [-1i64, 1i64] {
-                if let Some(adj_day) = shift_civil_ymd(date, delta) {
-                    extra.push(archive_dir.join(adj_day).join(format!("{safe_id}.json")));
+            if target_from_video != Some(true) {
+                for delta in [-1i64, 1i64] {
+                    if let Some(adj_day) = shift_civil_ymd(date, delta) {
+                        extra.push(archive_dir.join(adj_day).join(format!("{safe_id}.json")));
+                    }
                 }
             }
             extra.push(archive_dir.join(format!("{safe_id}.json")));
@@ -1565,16 +1622,7 @@ pub fn delete_match_record_with_start(
                 let Ok(cand_rec) = parse_record(&raw) else {
                     continue;
                 };
-                if cand_rec.match_id == match_id
-                    && target_from_video.is_none_or(|fv| cand_rec.from_video == fv)
-                    && records_same_match(
-                        date,
-                        target_started,
-                        &cand_rec.date,
-                        cand_rec.started_at_unix,
-                        match_id,
-                    )
-                {
+                if matches_target(&cand_rec) {
                     to_delete.push(cand);
                 }
             }
@@ -1594,6 +1642,15 @@ pub fn delete_match_record_with_start(
     } else {
         Err(errs.join("; "))
     }
+}
+
+pub fn delete_match_record_with_start(
+    archive_dir: &Path,
+    date: &str,
+    match_id: &str,
+    known_started: Option<u64>,
+) -> Result<(), String> {
+    delete_match_record_matching(archive_dir, date, match_id, known_started, None)
 }
 
 pub fn delete_match_record(archive_dir: &Path, date: &str, match_id: &str) -> Result<(), String> {
@@ -1639,8 +1696,12 @@ pub fn load_all_matches(archive_dir: &Path) -> Vec<MatchRecord> {
     // A merged file and its locked predecessor can coexist until the next save.
     // Reconcile them before filtering by date or counting events.
     let mut files = load_archive_files(archive_dir);
-    files.sort_by(|a, b| a.match_id.cmp(&b.match_id)
-        .then_with(|| a.started_at_unix.cmp(&b.started_at_unix)));
+    files.sort_by(|a, b| {
+        a.from_video
+            .cmp(&b.from_video)
+            .then_with(|| a.match_id.cmp(&b.match_id))
+            .then_with(|| a.started_at_unix.cmp(&b.started_at_unix))
+    });
     let mut matches: Vec<MatchRecord> = Vec::new();
     for rec in files {
         if let Some(prev) = matches.last_mut().filter(|p| is_same_match_record(p, &rec)) {
@@ -3220,6 +3281,128 @@ mod tests {
         assert!(!del_b_path.exists(), "cross-midnight second fragment must be deleted too");
         assert!(del_other_path.is_file(), "unrelated earlier match with same ID must survive");
         assert_eq!(load_all_matches(&archive_dir).iter().filter(|r| r.match_id == "del999").count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_v0991_video_isolation_and_outcome_conflict() {
+        let dir = std::env::temp_dir().join(format!(
+            "pubg_matchlog_v0991_ms_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make_ev = |id: u64, at_ms: u64, vic: &str| MatchEvent {
+            id,
+            ts_label: "00:10".into(),
+            at_ms,
+            last_seen_ms: Some(at_ms + 250),
+            attacker_width_px: 0,
+            victim_width_px: 0,
+            consensus_locked: false,
+            restored: false,
+            weapon_score: 0.85,
+            weapon_hits: 2,
+            confirmed_player_attack: true,
+            seen_with_death: false,
+            victim_team_votes: Vec::new(),
+            attacker_team_votes: vec![(10, 2)],
+            attacker_team: Some(10),
+            attacker_name: Some("AlphaOne".into()),
+            victim_team: 20,
+            victim_name: vic.into(),
+            action: "kill".into(),
+            headshot: false,
+            weapon_name: Some("M416".into()),
+            weapon_icon: None,
+            is_own_team: false,
+            is_wipe_credit: false,
+        };
+
+        // Item 5a/5b: two independent video reviews with same Match ID across midnight (60s apart)
+        // must remain 2 distinct records with from_video = true and delete independently.
+        let mut t_v1 = MatchTracker::new(2);
+        t_v1.use_absolute_ts = true;
+        t_v1.current_match_id = Some("midvid".into());
+        t_v1.started_at_unix = Some(1_700_086_170);
+        t_v1.events.push(make_ev(1, 5_000, "VodVictimA"));
+        let mut rec_v1 = build_match_record(&t_v1, 10_000, None);
+        rec_v1.date = "2026-12-27".into();
+        let p_v1 = dir.join("2026-12-27").join("midvid.json");
+        atomic_write_json(&p_v1, &rec_v1).unwrap();
+
+        let mut t_v2 = MatchTracker::new(2);
+        t_v2.use_absolute_ts = true;
+        t_v2.current_match_id = Some("midvid".into());
+        t_v2.started_at_unix = Some(1_700_086_230);
+        t_v2.events.push(make_ev(1, 8_000, "VodVictimB"));
+        let mut rec_v2 = build_match_record(&t_v2, 12_000, None);
+        rec_v2.date = "2026-12-28".into();
+        let p_v2 = dir.join("2026-12-28").join("midvid.json");
+        atomic_write_json(&p_v2, &rec_v2).unwrap();
+
+        let loaded = load_all_matches(&dir);
+        let vids: Vec<_> = loaded.iter().filter(|r| r.match_id == "midvid").collect();
+        assert_eq!(vids.len(), 2, "distinct video reviews must not merge across midnight");
+        assert!(vids.iter().all(|r| r.from_video), "from_video must stay true");
+
+        delete_match_record(&dir, "2026-12-27", "midvid").unwrap();
+        assert!(!p_v1.exists());
+        assert!(p_v2.is_file(), "deleting first video review must not delete second review");
+
+        // Item 5c: saving a bound live monitor match must NOT delete an unbound video `manual_*`
+        // started in the exact same second.
+        let shared_start = 1_700_100_000u64;
+        let mut vod_unb = MatchTracker::new(2);
+        vod_unb.use_absolute_ts = true;
+        vod_unb.started_at_unix = Some(shared_start);
+        vod_unb.events.push(make_ev(1, 4_000, "UnboundVodVictim"));
+        let vod_manual_path = save_match_record(&dir, &vod_unb, 10_000).unwrap();
+        assert!(vod_manual_path.is_file());
+
+        let mut live_bound = MatchTracker::new(2);
+        live_bound.current_match_id = Some("liv991".into());
+        live_bound.started_at_unix = Some(shared_start);
+        live_bound.events.push(make_ev(1, 4_000, "LiveVictim"));
+        assert!(temp_manual_archive_paths(&dir, &live_bound).is_empty());
+        let live_path = save_match_record(&dir, &live_bound, 10_000).unwrap();
+        assert!(live_path.is_file());
+        assert!(
+            vod_manual_path.is_file(),
+            "live monitor save must not delete video manual_* file from same second"
+        );
+
+        // Item 7: Duo with 2 known alive squadmates and ALIVE == 1 is contradictory -> outcome "unknown"
+        let mut conflict = MatchTracker::new(2);
+        conflict.current_match_id = Some("out991".into());
+        conflict.started_at_unix = Some(shared_start + 60);
+        conflict.set_detected_my_nick("CedarWolf");
+        conflict.merge_detected_squad_slots(&[(0, "CedarWolf".into()), (1, "BlueHeron".into())]);
+        conflict.my_team_id = Some(37);
+        conflict.events.push(MatchEvent {
+            attacker_team: Some(37),
+            attacker_name: Some("CedarWolf".into()),
+            is_own_team: true,
+            ..make_ev(1, 5_000, "EnemyOne")
+        });
+        conflict.hud_alive = Some(1);
+        conflict.min_hud_alive = Some(1);
+        let rec_conflict = build_match_record(&conflict, 10_000, None);
+        assert_eq!(rec_conflict.outcome, "unknown");
+        // Exact match (ALIVE == 2 with 2 alive own) -> "win"
+        conflict.hud_alive = Some(2);
+        conflict.min_hud_alive = Some(2);
+        let rec_win = build_match_record(&conflict, 10_000, None);
+        assert_eq!(rec_win.outcome, "win");
+        // Manual override still takes precedence even when conflicted
+        conflict.hud_alive = Some(1);
+        conflict.min_hud_alive = Some(1);
+        let rec_manual = build_match_record(&conflict, 10_000, Some("win"));
+        assert_eq!(rec_manual.outcome, "win");
+        assert!(rec_manual.outcome_manual);
 
         let _ = fs::remove_dir_all(&dir);
     }

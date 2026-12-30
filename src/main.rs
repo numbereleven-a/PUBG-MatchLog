@@ -51,20 +51,20 @@ use wry::{WebContext, WebViewBuilder};
 
 use crate::capture::{
     enumerate_monitors, ffmpeg_available, probe_video_match_id, probe_video_squad_hud,
-    ScreenCapturer, VideoCapturer, MAX_VIDEO_SEEK_SECS,
+    ScreenCapturer, VideoCapturer, VideoFrameRead, MAX_VIDEO_SEEK_SECS,
 };
 use crate::debug_log::DebugLogger;
 use crate::hotkeys::{HotkeyAction, HotkeyBindings, HotkeyManager, HotkeyStatus};
 use crate::icons::{resolve_assets_dir, IconBank};
 use crate::match_store::{
     analytics_with_names, build_match_record, clear_session_state, delete_match_record,
-    delete_match_record_with_start, find_archived_match_near, load_archive_backups,
-    load_match_detail, load_session_state, matches_resumable_base_id, merge_archive_records,
-    now_unix_secs, records_same_match, resolve_archive_dir, save_archive_backups,
-    save_existing_match_record, save_match_record, save_recovery_state, save_session_state,
-    set_match_outcome, temp_manual_archive_paths, unique_post_reset_archive_key,
-    unique_same_day_archive_key, unix_to_local_hhmmss, unix_to_local_ymd, AnalyticsReport,
-    MatchRecord,
+    delete_match_record_matching, find_archived_match_near, is_same_match_record,
+    load_archive_backups, load_match_detail, load_session_state, matches_resumable_base_id,
+    merge_archive_records, now_unix_secs, records_same_match, resolve_archive_dir,
+    save_archive_backups, save_existing_match_record, save_match_record, save_recovery_state,
+    save_session_state, set_match_outcome, temp_manual_archive_paths,
+    unique_post_reset_archive_key, unique_same_day_archive_key, unix_to_local_hhmmss,
+    unix_to_local_ymd, AnalyticsReport, MatchRecord,
 };
 use crate::ocr::WinOcr;
 use crate::parser::{
@@ -629,7 +629,15 @@ fn run_bench_video(
     let mut frame_count = 0u64;
     let mut last_alive_sec: Option<u64> = None;
 
-    while let Some((ts_ms, full_frame)) = video.next_frame() {
+    loop {
+        let (ts_ms, full_frame) = match video.next_frame() {
+            VideoFrameRead::Frame(ts_ms, full_frame) => (ts_ms, full_frame),
+            VideoFrameRead::Eof => break,
+            VideoFrameRead::Error(err) => {
+                logger.line(&format!("BENCH_VIDEO_ERR {err}"));
+                return Err(err);
+            }
+        };
         frame_count += 1;
         let cur_sec = ts_ms / 1000;
         let need_alive = last_alive_sec.is_none_or(|s| cur_sec > s);
@@ -1525,16 +1533,11 @@ impl ArchiveBackups {
     }
 
     fn insert(&mut self, record: MatchRecord) {
-        if let Some(existing) = self.records.iter_mut().find(|saved| {
-            saved.match_id == record.match_id
-                && records_same_match(
-                    &saved.date,
-                    saved.started_at_unix,
-                    &record.date,
-                    record.started_at_unix,
-                    &record.match_id,
-                )
-        }) {
+        if let Some(existing) = self
+            .records
+            .iter_mut()
+            .find(|saved| is_same_match_record(saved, &record))
+        {
             *existing = if existing.updated_at_unix > record.updated_at_unix {
                 merge_archive_records(&record, existing)
             } else {
@@ -1762,7 +1765,7 @@ fn archive_superseded_pending_session(
         .unwrap_or(fallback_key.as_str());
     let archived = load_match_detail(archive_dir, &sess.date, key);
     let already_saved = archived.is_some_and(|rec| {
-        if rec.updated_at_unix < sess.updated_at_unix {
+        if rec.from_video || rec.updated_at_unix < sess.updated_at_unix {
             return false;
         }
         let mut need = std::collections::BTreeMap::new();
@@ -1803,6 +1806,74 @@ fn is_session_fresh(sess: &crate::match_store::SessionState, now_unix: u64) -> b
     ref_ts > 0 && now_unix.saturating_sub(ref_ts) <= 6 * 3600
 }
 
+fn any_session_in_chain_fresh(sess: &crate::match_store::SessionState, now_unix: u64) -> bool {
+    let mut cur = Some(sess);
+    while let Some(node) = cur {
+        if is_session_fresh(node, now_unix) {
+            return true;
+        }
+        cur = node.unbound.as_deref();
+    }
+    false
+}
+
+fn flatten_session_chain(
+    mut sess: crate::match_store::SessionState,
+) -> Vec<crate::match_store::SessionState> {
+    let mut out = Vec::new();
+    loop {
+        let next = sess.unbound.take().map(|b| *b);
+        out.push(sess);
+        match next {
+            Some(n) => sess = n,
+            None => break,
+        }
+    }
+    out
+}
+
+fn archive_session_chain(
+    sess: crate::match_store::SessionState,
+    base_dir: &Path,
+    archive_dir: &Path,
+    settings: &AppSettings,
+    unsaved_archive_backups: &mut ArchiveBackups,
+    logger: &mut DebugLogger,
+) -> Option<ToastNotice> {
+    if !settings.archive_matches_enabled {
+        return None;
+    }
+    let mut first_err: Option<ToastNotice> = None;
+    for node in flatten_session_chain(sess) {
+        if node.events.is_empty() {
+            continue;
+        }
+        if let Some(toast) = archive_superseded_pending_session(
+            &node,
+            base_dir,
+            archive_dir,
+            unsaved_archive_backups,
+            logger,
+        ) {
+            if first_err.is_none() {
+                first_err = Some(toast);
+            }
+        }
+    }
+    first_err
+}
+
+fn sync_saved_archive_key(tracker: &mut MatchTracker, saved_path: &Path) {
+    if tracker.use_absolute_ts || tracker.current_match_id.is_none() {
+        return;
+    }
+    if let Some(stem) = saved_path.file_stem().and_then(|s| s.to_str()) {
+        if !stem.is_empty() && tracker.effective_archive_id().as_deref() != Some(stem) {
+            tracker.archive_key = Some(stem.to_string());
+        }
+    }
+}
+
 fn restore_startup_session(
     base_dir: &Path,
     archive_dir: &Path,
@@ -1811,42 +1882,72 @@ fn restore_startup_session(
     unsaved_archive_backups: &mut ArchiveBackups,
     logger: &mut DebugLogger,
     now_unix: u64,
-) -> Option<crate::match_store::SessionState> {
-    let mut pending_session = load_session_state(base_dir)
-        .filter(|s| s.match_id.is_some() && (!s.events.is_empty() || s.unbound.is_some()));
-    // A bound nested session contains the match captured while waiting for manual confirmation.
-    if pending_session
-        .as_ref()
-        .and_then(|s| s.unbound.as_ref())
-        .is_some_and(|u| u.match_id.is_some())
-    {
-        let mut session = pending_session.take().unwrap();
-        let nested = session.unbound.take().unwrap();
-        if is_session_fresh(&session, now_unix) || is_session_fresh(&nested, now_unix) {
-            session.unbound = Some(nested);
+) -> (Option<crate::match_store::SessionState>, Option<ToastNotice>) {
+    let Some(mut session) = load_session_state(base_dir) else {
+        return (None, None);
+    };
+
+    // Unbound root session (events captured before Match ID was recognized).
+    if session.match_id.is_none() {
+        if session.events.is_empty() && session.unbound.is_none() {
+            clear_session_state(base_dir);
+            return (None, None);
+        }
+        if !session.events.is_empty() && is_session_fresh(&session, now_unix) {
             tracker.restore_from_session(&session);
-        } else {
-            if settings.archive_matches_enabled {
-                let _ = archive_superseded_pending_session(
-                    &session,
-                    base_dir,
-                    archive_dir,
-                    unsaved_archive_backups,
-                    logger,
-                );
-                let _ = archive_superseded_pending_session(
-                    &nested,
-                    base_dir,
-                    archive_dir,
-                    unsaved_archive_backups,
-                    logger,
-                );
-            }
+            logger.line(&format!(
+                "SESSION_RESTORED_UNBOUND events={}",
+                tracker.events.len()
+            ));
+            return (None, None);
+        }
+        logger.line(&format!(
+            "STALE_UNBOUND_SESSION_ARCHIVED date={} events={}",
+            session.date,
+            session.events.len()
+        ));
+        let err = archive_session_chain(
+            session,
+            base_dir,
+            archive_dir,
+            settings,
+            unsaved_archive_backups,
+            logger,
+        );
+        if err.is_none() {
             clear_session_state(base_dir);
         }
+        return (None, err);
     }
-    if let Some(s) = pending_session.as_mut() {
-        if let Some(unbound) = s.unbound.take().filter(|u| !u.events.is_empty()) {
+
+    // A bound chain (A -> B -> C...) contains matches captured while waiting for manual confirmation.
+    if session
+        .unbound
+        .as_ref()
+        .is_some_and(|u| u.match_id.is_some())
+    {
+        if any_session_in_chain_fresh(&session, now_unix) {
+            tracker.restore_from_session(&session);
+            return (None, None);
+        }
+        let err = archive_session_chain(
+            session,
+            base_dir,
+            archive_dir,
+            settings,
+            unsaved_archive_backups,
+            logger,
+        );
+        if err.is_none() {
+            clear_session_state(base_dir);
+        }
+        return (None, err);
+    }
+
+    // Bound pending root with optional unbound tail (events after restart before ID bound).
+    let mut err = None;
+    if let Some(unbound) = session.unbound.take() {
+        if !unbound.events.is_empty() {
             if is_session_fresh(&unbound, now_unix) {
                 tracker.restore_from_session(&unbound);
             } else {
@@ -1855,31 +1956,29 @@ fn restore_startup_session(
                     unbound.date,
                     unbound.events.len()
                 ));
-                if settings.archive_matches_enabled {
-                    let _ = archive_superseded_pending_session(
-                        &unbound,
-                        base_dir,
-                        archive_dir,
-                        unsaved_archive_backups,
-                        logger,
-                    );
-                }
+                err = archive_session_chain(
+                    *unbound,
+                    base_dir,
+                    archive_dir,
+                    settings,
+                    unsaved_archive_backups,
+                    logger,
+                );
             }
         }
-        logger.line(&format!(
-            "SESSION_RECOVERY_READY match_id={:?} events={}",
-            s.match_id,
-            s.events.len()
-        ));
     }
-    if pending_session
-        .as_ref()
-        .is_some_and(|s| s.events.is_empty())
-    {
-        pending_session = None;
-        clear_session_state(base_dir);
+    if session.events.is_empty() {
+        if err.is_none() {
+            clear_session_state(base_dir);
+        }
+        return (None, err);
     }
-    pending_session
+    logger.line(&format!(
+        "SESSION_RECOVERY_READY match_id={:?} events={}",
+        session.match_id,
+        session.events.len()
+    ));
+    (Some(session), err)
 }
 
 fn finish_video_lobby_match(
@@ -1907,6 +2006,14 @@ fn finish_video_lobby_match(
     Ok(saved)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeletedArchiveTarget {
+    date: String,
+    match_id: String,
+    from_video: Option<bool>,
+    started_at_unix: Option<u64>,
+}
+
 fn delete_archived_match_everywhere(
     base_dir: &Path,
     archive_dir: &Path,
@@ -1915,39 +2022,69 @@ fn delete_archived_match_everywhere(
     live_tracker: &MatchTracker,
     date: &str,
     match_id: &str,
-) -> Result<(), String> {
+) -> Result<DeletedArchiveTarget, String> {
     unsaved_archive_backups.load(base_dir)?;
-    let target_started = load_match_detail(archive_dir, date, match_id)
+    let primary_rec = load_match_detail(archive_dir, date, match_id)
+        .or_else(|| {
+            unsaved_archive_backups
+                .records
+                .iter()
+                .find(|r| r.date == date && r.match_id == match_id)
+                .cloned()
+        })
+        .or_else(|| load_match_detail(&base_dir.join("pending_matches"), date, match_id));
+    let target_from_video = primary_rec.as_ref().map(|r| r.from_video);
+    let target_started = primary_rec
+        .as_ref()
         .map(|r| r.started_at_unix)
         .filter(|&s| s > 0)
         .or_else(|| {
             unsaved_archive_backups
                 .records
                 .iter()
-                .find(|r| r.date == date && r.match_id == match_id && r.started_at_unix > 0)
+                .find(|r| {
+                    r.date == date
+                        && r.match_id == match_id
+                        && target_from_video.is_none_or(|fv| r.from_video == fv)
+                        && r.started_at_unix > 0
+                })
                 .map(|r| r.started_at_unix)
         })
         .or_else(|| {
             load_match_detail(&base_dir.join("pending_matches"), date, match_id)
+                .filter(|r| target_from_video.is_none_or(|fv| r.from_video == fv))
                 .map(|r| r.started_at_unix)
                 .filter(|&s| s > 0)
         });
 
-    delete_match_record_with_start(
+    delete_match_record_matching(
         &base_dir.join("pending_matches"),
         date,
         match_id,
         target_started,
+        target_from_video,
     )?;
-    delete_match_record_with_start(archive_dir, date, match_id, target_started)?;
+    delete_match_record_matching(
+        archive_dir,
+        date,
+        match_id,
+        target_started,
+        target_from_video,
+    )?;
 
     let ref_started = target_started.unwrap_or(0);
     let remaining: Vec<_> = unsaved_archive_backups
         .records
         .iter()
         .filter(|rec| {
-            !(rec.match_id == match_id
-                && records_same_match(date, ref_started, &rec.date, rec.started_at_unix, match_id))
+            let matches = rec.match_id == match_id
+                && target_from_video.is_none_or(|fv| rec.from_video == fv)
+                && if rec.from_video || target_from_video == Some(true) {
+                    rec.date == date && target_started.is_none_or(|s| rec.started_at_unix == s)
+                } else {
+                    records_same_match(date, ref_started, &rec.date, rec.started_at_unix, match_id)
+                };
+            !matches
         })
         .cloned()
         .collect();
@@ -1957,10 +2094,12 @@ fn delete_archived_match_everywhere(
         unsaved_archive_backups.memory_only = false;
     }
 
-    if pending_session.as_ref().is_some_and(|s| {
-        s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(match_id)
-            && records_same_match(date, ref_started, &s.date, s.started_at_unix, match_id)
-    }) {
+    if target_from_video != Some(true)
+        && pending_session.as_ref().is_some_and(|s| {
+            s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(match_id)
+                && records_same_match(date, ref_started, &s.date, s.started_at_unix, match_id)
+        })
+    {
         if live_tracker.events.is_empty() {
             clear_session_state(base_dir);
         } else {
@@ -1968,23 +2107,58 @@ fn delete_archived_match_everywhere(
         }
         *pending_session = None;
     }
-    Ok(())
+    Ok(DeletedArchiveTarget {
+        date: date.to_string(),
+        match_id: match_id.to_string(),
+        from_video: target_from_video,
+        started_at_unix: target_started,
+    })
 }
 
-fn live_tracker_matches_archive(tracker: &MatchTracker, date: &str, match_id: &str) -> bool {
+fn live_tracker_matches_deleted(tracker: &MatchTracker, target: &DeletedArchiveTarget) -> bool {
     if tracker.events.is_empty() {
         return false;
+    }
+    if let Some(fv) = target.from_video {
+        if fv != tracker.use_absolute_ts {
+            return false;
+        }
     }
     let Some(started) = tracker.started_at_unix else {
         return false;
     };
-    if unix_to_local_ymd(started) != date {
-        return false;
-    }
+    let tracker_date = unix_to_local_ymd(started);
     let current_id = tracker
         .effective_archive_id()
         .unwrap_or_else(|| format!("manual_{}", crate::match_store::unix_to_local_hhmmss(started)));
-    current_id == match_id
+    let same_key = current_id == target.match_id
+        || (!tracker.use_absolute_ts
+            && tracker.archive_key.is_none()
+            && matches_resumable_base_id(&target.match_id, &current_id)
+            && target.started_at_unix.is_some_and(|s| s == started));
+    if !same_key {
+        return false;
+    }
+    if tracker.use_absolute_ts {
+        tracker_date == target.date && target.started_at_unix.is_none_or(|s| s == started)
+    } else if let Some(ds) = target.started_at_unix.filter(|&s| s > 0) {
+        records_same_match(&tracker_date, started, &target.date, ds, &current_id)
+    } else {
+        tracker_date == target.date
+    }
+}
+
+#[cfg(test)]
+fn live_tracker_matches_archive(tracker: &MatchTracker, date: &str, match_id: &str) -> bool {
+    live_tracker_matches_deleted(
+        tracker,
+        &DeletedArchiveTarget {
+            date: date.to_string(),
+            match_id: match_id.to_string(),
+            from_video: None,
+            started_at_unix: None,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2050,9 +2224,12 @@ fn handle_match_watermark(
                         .iter()
                         .any(|p| p.is_file())
                 {
-                    if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
-                        logger.line(&format!("ARCHIVE_MIGRATE_ERR id={post_reset_key} err={e}"));
-                        toast = Some(ToastNotice::error("archive_error", e));
+                    match save_match_record(archive_dir, tracker, logical_now_ms) {
+                        Ok(saved) => sync_saved_archive_key(tracker, &saved),
+                        Err(e) => {
+                            logger.line(&format!("ARCHIVE_MIGRATE_ERR id={post_reset_key} err={e}"));
+                            toast = Some(ToastNotice::error("archive_error", e));
+                        }
                     }
                 }
                 return (true, toast);
@@ -2106,9 +2283,12 @@ fn handle_match_watermark(
                                 .iter()
                                 .any(|p| p.is_file())
                         {
-                            if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
-                                logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
-                                toast = Some(ToastNotice::error("archive_error", e));
+                            match save_match_record(archive_dir, tracker, logical_now_ms) {
+                                Ok(saved) => sync_saved_archive_key(tracker, &saved),
+                                Err(e) => {
+                                    logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
+                                    toast = Some(ToastNotice::error("archive_error", e));
+                                }
                             }
                         }
                         return (true, toast);
@@ -2137,9 +2317,12 @@ fn handle_match_watermark(
                         .iter()
                         .any(|p| p.is_file())
                     {
-                        if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
-                            logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
-                            toast = Some(ToastNotice::error("archive_error", e));
+                        match save_match_record(archive_dir, tracker, logical_now_ms) {
+                            Ok(saved) => sync_saved_archive_key(tracker, &saved),
+                            Err(e) => {
+                                logger.line(&format!("ARCHIVE_MIGRATE_ERR id={id} err={e}"));
+                                toast = Some(ToastNotice::error("archive_error", e));
+                            }
                         }
                     }
                     return (true, toast);
@@ -2171,6 +2354,7 @@ fn handle_match_watermark(
             {
                 match save_match_record(archive_dir, tracker, logical_now_ms) {
                     Ok(saved) => {
+                        sync_saved_archive_key(tracker, &saved);
                         logger.line(&format!(
                             "MATCH_MIGRATED_FROM_MANUAL id={id} file={}",
                             log_path_label(&saved)
@@ -2489,6 +2673,40 @@ fn flush_worker_state_on_shutdown(
     logger.line("APP_SHUTDOWN");
 }
 
+fn filter_queued_commands_for_shutdown(queued_cmds: &mut Vec<WorkerCmd>) -> bool {
+    if let Some(shut_pos) = queued_cmds
+        .iter()
+        .position(|c| matches!(c, WorkerCmd::Shutdown))
+    {
+        queued_cmds.truncate(shut_pos + 1);
+        queued_cmds.retain(|c| {
+            matches!(
+                c,
+                WorkerCmd::Shutdown
+                    | WorkerCmd::AppendNames(_)
+                    | WorkerCmd::LogLine(_)
+                    | WorkerCmd::UpdateSettings { .. }
+                    | WorkerCmd::ResetSettings { .. }
+                    | WorkerCmd::SetMode { .. }
+                    | WorkerCmd::SelectMonitor { .. }
+                    | WorkerCmd::AcceptDetectedNewMatch(_)
+                    | WorkerCmd::DismissDetectedNewMatch(_)
+                    | WorkerCmd::SetTeamSize { .. }
+                    | WorkerCmd::SetAlwaysOnTop { .. }
+                    | WorkerCmd::SetArchiveDir(_)
+                    | WorkerCmd::SetKeyFile(_)
+                    | WorkerCmd::Reset
+                    | WorkerCmd::FinishLobbyMatch
+                    | WorkerCmd::SaveMatchNow { .. }
+                    | WorkerCmd::SetMatchOutcome { .. }
+                    | WorkerCmd::DeleteMatchRecord { .. }
+            )
+        });
+        return true;
+    }
+    false
+}
+
 fn configure_feed_ocr(ocr: &WinOcr, parser: &mut FrameParser, enabled: bool, logger: &mut DebugLogger) {
     if let Err(e) = ocr.set_ppocr(enabled) {
         logger.line(&format!("PP_OCR_INIT_ERR {e}"));
@@ -2666,7 +2884,7 @@ fn worker_loop(
 
     // Load crash-recovery session state (preserving fresh unbound events while archiving stale ones separately!)
     let mut unsaved_archive_backups = ArchiveBackups::default();
-    let mut pending_session = restore_startup_session(
+    let (mut pending_session, mut startup_toast) = restore_startup_session(
         &base_dir,
         &archive_dir,
         &settings,
@@ -2675,8 +2893,21 @@ fn worker_loop(
         &mut logger,
         now_unix_secs(),
     );
+    let mut preserve_stale_session_file = startup_toast.is_some();
     let mut manually_reset_match_id: Option<String> = None;
     flush_archive_backups(&base_dir, &archive_dir, &mut unsaved_archive_backups, &mut logger);
+    if preserve_stale_session_file
+        && !unsaved_archive_backups.memory_only
+        && unsaved_archive_backups.records.is_empty()
+    {
+        if pending_session.is_none()
+            && tracker.events.is_empty()
+            && tracker.proposed_match.is_none()
+        {
+            clear_session_state(&base_dir);
+        }
+        preserve_stale_session_file = false;
+    }
     let mut live_tracker = None;
     let mut last_archive_err_toast: Option<Instant> = None;
 
@@ -2686,6 +2917,7 @@ fn worker_loop(
     let mut video_clock_ms = 0u64;
     let mut video_paused = false;
     let mut video_finished = false;
+    let mut video_error: Option<String> = None;
     let mut monitor_paused = false;
     let mut video_speed = 1.0f64;
     let mut video_wall_anchor = Instant::now();
@@ -2826,37 +3058,9 @@ fn worker_loop(
             }
         }
         // When Shutdown is queued, keep preceding lightweight state/persistence commands up to Shutdown
-        // (so edits like nickname onblur, reset, outcome, delete, or archive folder aren't dropped!)
+        // (so edits like nickname onblur, reset, lobby finish, outcome, delete, or archive folder aren't dropped!)
         // while skipping slow/UI-only commands (PlayVideo, LoadAnalytics, CaptureRoiPreview, Open*Dir).
-        if let Some(shut_pos) = queued_cmds
-            .iter()
-            .position(|c| matches!(c, WorkerCmd::Shutdown))
-        {
-            queued_cmds.truncate(shut_pos + 1);
-            queued_cmds.retain(|c| {
-                matches!(
-                    c,
-                    WorkerCmd::Shutdown
-                        | WorkerCmd::AppendNames(_)
-                        | WorkerCmd::LogLine(_)
-                        | WorkerCmd::UpdateSettings { .. }
-                        | WorkerCmd::ResetSettings { .. }
-                        | WorkerCmd::SetMode { .. }
-                        | WorkerCmd::SelectMonitor { .. }
-                        | WorkerCmd::AcceptDetectedNewMatch(_)
-                        | WorkerCmd::DismissDetectedNewMatch(_)
-                        | WorkerCmd::SetTeamSize { .. }
-                        | WorkerCmd::SetAlwaysOnTop { .. }
-                        | WorkerCmd::SetArchiveDir(_)
-                        | WorkerCmd::SetKeyFile(_)
-                        | WorkerCmd::Reset
-                        | WorkerCmd::SaveMatchNow { .. }
-                        | WorkerCmd::SetMatchOutcome { .. }
-                        | WorkerCmd::DeleteMatchRecord { .. }
-                )
-            });
-        }
-        let shutting_down = queued_cmds.iter().any(|c| matches!(c, WorkerCmd::Shutdown));
+        let shutting_down = filter_queued_commands_for_shutdown(&mut queued_cmds);
         for cmd in queued_cmds.drain(..) {
             let cmd = match (cmd, tracker.proposed_id()) {
                 (WorkerCmd::Reset, Some(id)) => WorkerCmd::AcceptDetectedNewMatch(id.to_owned()),
@@ -2878,7 +3082,12 @@ fn worker_loop(
                 WorkerCmd::LogLine(line) => {
                     logger.line(&line);
                 }
-                WorkerCmd::RequestSnapshot => force_push = true,
+                WorkerCmd::RequestSnapshot => {
+                    force_push = true;
+                    if let Some(toast) = startup_toast.take() {
+                        let _ = proxy.send_event(UserEvent::Toast(toast));
+                    }
+                }
                 WorkerCmd::ReloadNames | WorkerCmd::AppendNames(_) => {
                     if let WorkerCmd::AppendNames(names) = cmd {
                         let reply = match nicknames::append(&base_dir, &names) {
@@ -3148,6 +3357,7 @@ fn worker_loop(
                     video_path = None;
                     video_paused = false;
                     video_finished = false;
+                    video_error = None;
                     monitor_paused = false;
                     mode = settings.mode.clone();
                     tracker.use_absolute_ts = false;
@@ -3213,6 +3423,7 @@ fn worker_loop(
                         match save_match_record(&archive_dir, &tracker, ts) {
                             Ok(p) => {
                                 if mode != "video" {
+                                    sync_saved_archive_key(&mut tracker, &p);
                                     archive_dirty = false;
                                     last_archive_save = Instant::now();
                                 }
@@ -3245,7 +3456,8 @@ fn worker_loop(
                         && !tracker.events.is_empty()
                     {
                         match save_match_record(&archive_dir, &tracker, now_unix_ms()) {
-                            Ok(_) => {
+                            Ok(saved) => {
+                                sync_saved_archive_key(&mut tracker, &saved);
                                 archive_dirty = false;
                                 last_archive_save = Instant::now();
                             }
@@ -3308,12 +3520,15 @@ fn worker_loop(
                         &date,
                         &match_id,
                     );
-                    if let Err(e) = result {
-                        logger.line(&format!("DELETE_MATCH_ERR id={match_id} err={e}"));
-                        let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error("archive_error", e)));
-                    } else {
-                        let live = live_tracker.as_mut().unwrap_or(&mut tracker);
-                        if live_tracker_matches_archive(live, &date, &match_id) {
+                    match result {
+                        Err(e) => {
+                            logger.line(&format!("DELETE_MATCH_ERR id={match_id} err={e}"));
+                            let _ = proxy
+                                .send_event(UserEvent::Toast(ToastNotice::error("archive_error", e)));
+                        }
+                        Ok(deleted) => {
+                            let live = live_tracker.as_mut().unwrap_or(&mut tracker);
+                            if live_tracker_matches_deleted(live, &deleted) {
                             if let Some(next) = live.proposed_match.take() {
                                 manually_reset_match_id = None;
                                 *live = *next;
@@ -3366,6 +3581,7 @@ fn worker_loop(
                             }
                         }
                     }
+                    }
                     if !shutting_down {
                         spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
@@ -3412,6 +3628,7 @@ fn worker_loop(
                     video_path = None;
                     video_paused = false;
                     video_finished = false;
+                    video_error = None;
                     monitor_paused = false;
                     tracker.use_absolute_ts = false;
                     mode = "monitor".to_string();
@@ -3438,6 +3655,7 @@ fn worker_loop(
                     video_path = None;
                     video_paused = false;
                     video_finished = false;
+                    video_error = None;
                     monitor_paused = false;
                     tracker.use_absolute_ts = false;
                     mode = "monitor".to_string();
@@ -3562,6 +3780,7 @@ fn worker_loop(
                             video_clock_ms = 0;
                             video_paused = false;
                             video_finished = false;
+                            video_error = None;
                             video_wall_anchor = Instant::now();
                             video_ts_anchor_ms = 0;
                             last_video_hud_probe_sec = Some(2);
@@ -3604,6 +3823,7 @@ fn worker_loop(
                                     video_clock_ms = 0;
                                     video_paused = false;
                                     video_finished = false;
+                                    video_error = None;
                                     video_wall_anchor = Instant::now();
                                     video_ts_anchor_ms = 0;
                                     last_video_hud_probe_sec = None;
@@ -3634,6 +3854,7 @@ fn worker_loop(
                     video_path = None;
                     video_paused = false;
                     video_finished = false;
+                    video_error = None;
                     mode = settings.mode.clone();
                     tracker.use_absolute_ts = false;
                     logger.line(&format!("VIDEO_STOP return_mode={mode}"));
@@ -3682,6 +3903,7 @@ fn worker_loop(
                                 video_clock_ms = start_sec.saturating_mul(1000);
                                 video_paused = false;
                                 video_finished = false;
+                                video_error = None;
                                 video_wall_anchor = Instant::now();
                                 video_ts_anchor_ms = video_clock_ms;
                                 last_video_alive_sec = None;
@@ -3748,6 +3970,7 @@ fn worker_loop(
                                     video_clock_ms = 0;
                                     video_paused = false;
                                     video_finished = false;
+                                    video_error = None;
                                     video_wall_anchor = Instant::now();
                                     video_ts_anchor_ms = 0;
                                     last_video_hud_probe_sec = None;
@@ -3812,179 +4035,233 @@ fn worker_loop(
                             format!("ВИДЕО · {} ({:02}:{:02})", video_label, sec / 60, sec % 60)
                         };
                         ("video".to_string(), lbl, video_clock_ms)
-                    } else if let Some((ts_ms, full_frame)) =
-                        video.as_mut().and_then(|v| v.next_frame())
-                    {
-                        if video_clock_ms == video_ts_anchor_ms && ts_ms == video_ts_anchor_ms {
-                            video_wall_anchor = Instant::now();
-                        }
-                        video_clock_ms = ts_ms;
-                        let cur_sec = ts_ms / 1000;
-                        let need_alive = last_video_alive_sec.map(|s| cur_sec > s).unwrap_or(true);
-                        let (alive_bar, frame) = full_frame.split_alive_and_killfeed_opt(need_alive);
+                    } else {
+                        match video.as_mut().map(|v| v.next_frame()).unwrap_or(VideoFrameRead::Eof) {
+                            VideoFrameRead::Frame(ts_ms, full_frame) => {
+                                if video_clock_ms == video_ts_anchor_ms && ts_ms == video_ts_anchor_ms {
+                                    video_wall_anchor = Instant::now();
+                                }
+                                video_clock_ms = ts_ms;
+                                tracker.capture_match_mut().set_capture_clock(ts_ms);
+                                let cur_sec = ts_ms / 1000;
+                                let need_alive = last_video_alive_sec.map(|s| cur_sec > s).unwrap_or(true);
+                                let (alive_bar, frame) = full_frame.split_alive_and_killfeed_opt(need_alive);
 
-                        let in_lobby_any = tracker.capture_match().in_lobby();
-                        let mid_probe_step = if tracker.current_match_id.is_some() {
-                            if in_lobby_any { 2u64 } else { 5u64 }
-                        } else {
-                            match video_mid_probe_misses {
-                                0..=1 => 5u64,
-                                2..=3 => 15,
-                                4..=5 => 30,
-                                _ => 60,
-                            }
-                        };
-                        if last_video_mid_probe_sec
-                            .map(|last| cur_sec >= last.saturating_add(mid_probe_step))
-                            .unwrap_or(true)
-                        {
-                            last_video_mid_probe_sec = Some(cur_sec);
-                            if let Some(vp) = video_path.as_ref() {
-                                if let Some(mid_f) = probe_video_match_id(vp, cur_sec) {
-                                    if let Some(wm) = parse_bottom_right_match_id(&mid_f, &ocr) {
-                                        video_mid_probe_misses = 0;
-                                        let prev_active_id =
-                                            tracker.capture_match().current_match_id.clone();
-                                        let (wm_changed, wm_toast) = handle_match_watermark(
-                                            &mut tracker,
-                                            &mut parser,
-                                            &settings,
-                                            &base_dir,
-                                            &archive_dir,
-                                            &mut pending_session,
-                                            &mut manually_reset_match_id,
-                                            &mut unsaved_archive_backups,
-                                            false,
-                                            ts_ms,
-                                            wm,
-                                            &mut logger,
-                                        );
-                                        if tracker.capture_match().current_match_id
-                                            != prev_active_id
-                                        {
-                                            last_video_hud_probe_sec = None;
-                                            video_hud_probe_misses = 0;
+                                let in_lobby_any = tracker.capture_match().in_lobby();
+                                let mid_probe_step = if tracker.current_match_id.is_some() {
+                                    if in_lobby_any { 2u64 } else { 5u64 }
+                                } else {
+                                    match video_mid_probe_misses {
+                                        0..=1 => 5u64,
+                                        2..=3 => 15,
+                                        4..=5 => 30,
+                                        _ => 60,
+                                    }
+                                };
+                                if last_video_mid_probe_sec
+                                    .map(|last| cur_sec >= last.saturating_add(mid_probe_step))
+                                    .unwrap_or(true)
+                                {
+                                    last_video_mid_probe_sec = Some(cur_sec);
+                                    if let Some(vp) = video_path.as_ref() {
+                                        if let Some(mid_f) = probe_video_match_id(vp, cur_sec) {
+                                            if let Some(wm) = parse_bottom_right_match_id(&mid_f, &ocr) {
+                                                video_mid_probe_misses = 0;
+                                                let prev_active_id =
+                                                    tracker.capture_match().current_match_id.clone();
+                                                let (wm_changed, wm_toast) = handle_match_watermark(
+                                                    &mut tracker,
+                                                    &mut parser,
+                                                    &settings,
+                                                    &base_dir,
+                                                    &archive_dir,
+                                                    &mut pending_session,
+                                                    &mut manually_reset_match_id,
+                                                    &mut unsaved_archive_backups,
+                                                    false,
+                                                    ts_ms,
+                                                    wm,
+                                                    &mut logger,
+                                                );
+                                                if tracker.capture_match().current_match_id
+                                                    != prev_active_id
+                                                {
+                                                    last_video_hud_probe_sec = None;
+                                                    video_hud_probe_misses = 0;
+                                                }
+                                                if wm_changed {
+                                                    changed = true;
+                                                }
+                                                if let Some(t) = wm_toast {
+                                                    let _ = proxy.send_event(UserEvent::Toast(t));
+                                                }
+                                            } else {
+                                                video_mid_probe_misses = video_mid_probe_misses.saturating_add(1);
+                                                tracker.observe_match_id("");
+                                            }
+                                        } else {
+                                            video_mid_probe_misses = video_mid_probe_misses.saturating_add(1);
+                                            tracker.observe_match_id("");
                                         }
-                                        if wm_changed {
+                                    }
+                                }
+
+                                let active_tracker = tracker.capture_match_mut();
+
+                                if need_alive {
+                                    last_video_alive_sec = Some(cur_sec);
+                                    if let Some(ab) = alive_bar.as_ref() {
+                                        let alive = parse_alive_counter(ab, &ocr);
+                                        let was_lobby = active_tracker.in_lobby();
+                                        let toolbar = alive.is_none()
+                                            && crate::parser::lobby_toolbar_visible(&full_frame);
+                                        if active_tracker.observe_lobby_at(toolbar, ts_ms) {
+                                            if active_tracker.has_match_data() {
+                                                let _ = proxy.send_event(UserEvent::Toast(
+                                                    ToastNotice::warn("lobby_observed"),
+                                                ));
+                                            }
+                                            parser.clear_cache();
+                                        }
+                                        if active_tracker.in_lobby() != was_lobby {
+                                            logger.line(&format!(
+                                                "LOBBY_VISIBLE={}",
+                                                active_tracker.in_lobby()
+                                            ));
                                             changed = true;
                                         }
-                                        if let Some(t) = wm_toast {
-                                            let _ = proxy.send_event(UserEvent::Toast(t));
+                                        let before_alive = active_tracker.observed_alive();
+                                        if active_tracker.observe_hud(
+                                            alive,
+                                            alive.and_then(|_| parse_killed_counter(ab, &ocr)),
+                                            ts_ms,
+                                        ) {
+                                            if active_tracker.current_match_id.is_some()
+                                                && before_alive
+                                                    .zip(active_tracker.observed_alive())
+                                                    .is_some_and(|(a, b)| b >= a.saturating_add(5))
+                                            {
+                                                let _ = proxy.send_event(UserEvent::Toast(
+                                                    ToastNotice::warn("alive_jump"),
+                                                ));
+                                            }
+                                            logger.line(&format!(
+                                                "HUD_ALIVE={:?} KILLED={:?}",
+                                                active_tracker.observed_alive(),
+                                                active_tracker.hud_killed
+                                            ));
+                                            changed = true;
                                         }
-                                    } else {
-                                        video_mid_probe_misses = video_mid_probe_misses.saturating_add(1);
-                                        tracker.observe_match_id("");
+                                    }
+                                }
+
+                                let hud_probe_step = if active_tracker.squad_needs_retry() {
+                                    match video_hud_probe_misses {
+                                        0..=1 => 5u64,
+                                        2..=3 => 15,
+                                        4..=5 => 30,
+                                        _ => 60,
                                     }
                                 } else {
-                                    video_mid_probe_misses = video_mid_probe_misses.saturating_add(1);
-                                    tracker.observe_match_id("");
-                                }
-                            }
-                        }
-
-                        let active_tracker = tracker.capture_match_mut();
-
-                        if need_alive {
-                            last_video_alive_sec = Some(cur_sec);
-                            if let Some(ab) = alive_bar.as_ref() {
-                                let alive = parse_alive_counter(ab, &ocr);
-                                let was_lobby = active_tracker.in_lobby();
-                                let toolbar = alive.is_none()
-                                    && crate::parser::lobby_toolbar_visible(&full_frame);
-                                if active_tracker.observe_lobby(toolbar) {
-                                    if active_tracker.has_match_data() {
-                                        let _ = proxy.send_event(UserEvent::Toast(
-                                            ToastNotice::warn("lobby_observed"),
-                                        ));
+                                    45
+                                };
+                                if last_video_hud_probe_sec
+                                    .map(|last| cur_sec >= last.saturating_add(hud_probe_step))
+                                    .unwrap_or(true)
+                                {
+                                    last_video_hud_probe_sec = Some(cur_sec);
+                                    if let Some(vp) = video_path.as_ref() {
+                                        if let Some(hud) = probe_video_squad_hud(vp, cur_sec) {
+                                            let slots = parse_bottom_left_squad_hud(&hud, &ocr);
+                                            if active_tracker.merge_detected_squad_slots(&slots) {
+                                                video_hud_probe_misses = 0;
+                                                logger.line(&format!(
+                                                    "SQUAD_HUD_DETECTED at={cur_sec}s names={:?}",
+                                                    active_tracker.detected_squad_names()
+                                                ));
+                                                changed = true;
+                                            } else {
+                                                video_hud_probe_misses = video_hud_probe_misses.saturating_add(1);
+                                            }
+                                        } else {
+                                            video_hud_probe_misses = video_hud_probe_misses.saturating_add(1);
+                                        }
                                     }
-                                    parser.clear_cache();
                                 }
-                                if active_tracker.in_lobby() != was_lobby {
-                                    logger.line(&format!(
-                                        "LOBBY_VISIBLE={}",
-                                        active_tracker.in_lobby()
-                                    ));
-                                    changed = true;
-                                }
-                                if active_tracker.observe_hud(
-                                    alive,
-                                    alive.and_then(|_| parse_killed_counter(ab, &ocr)),
-                                    ts_ms,
-                                ) {
-                                    logger.line(&format!(
-                                        "HUD_ALIVE={:?} KILLED={:?}",
-                                        active_tracker.observed_alive(),
-                                        active_tracker.hud_killed
-                                    ));
-                                    changed = true;
-                                }
-                            }
-                        }
 
-                        let hud_probe_step = if active_tracker.squad_needs_retry() {
-                            match video_hud_probe_misses {
-                                0..=1 => 5u64,
-                                2..=3 => 15,
-                                4..=5 => 30,
-                                _ => 60,
-                            }
-                        } else {
-                            45
-                        };
-                        if last_video_hud_probe_sec
-                                .map(|last| cur_sec >= last.saturating_add(hud_probe_step))
-                                .unwrap_or(true)
-                        {
-                            last_video_hud_probe_sec = Some(cur_sec);
-                            if let Some(vp) = video_path.as_ref() {
-                                if let Some(hud) = probe_video_squad_hud(vp, cur_sec) {
-                                    let slots = parse_bottom_left_squad_hud(&hud, &ocr);
-                                    if active_tracker.merge_detected_squad_slots(&slots) {
-                                        video_hud_probe_misses = 0;
-                                        logger.line(&format!(
-                                            "SQUAD_HUD_DETECTED at={cur_sec}s names={:?}",
-                                            active_tracker.detected_squad_names()
-                                        ));
+                                if !active_tracker.in_lobby() {
+                                    let pt0 = Instant::now();
+                                    let rows = parser.parse_frame(&frame, &icons, &ocr, Some(&mut logger), ts_ms);
+                                    if check_ppocr_runtime_error(&ocr, &mut parser, &mut logger) {
+                                        force_push = true;
+                                    }
+                                    parse_us_since_stats += pt0.elapsed().as_micros() as u64;
+                                    frames_since_stats += 1;
+                                    if active_tracker.ingest_capture(&rows, &parser.knock_badges, ts_ms) {
                                         changed = true;
-                                    } else {
-                                        video_hud_probe_misses = video_hud_probe_misses.saturating_add(1);
                                     }
-                                } else {
-                                    video_hud_probe_misses = video_hud_probe_misses.saturating_add(1);
                                 }
+                                custom_sleep_ms = Some(if video_speed <= 0.0 { 10 } else { 20 });
+                                let sec = ts_ms / 1000;
+                                let lbl = if is_en {
+                                    format!("VIDEO · {} ({:02}:{:02})", video_label, sec / 60, sec % 60)
+                                } else {
+                                    format!("ВИДЕО · {} ({:02}:{:02})", video_label, sec / 60, sec % 60)
+                                };
+                                ("video".to_string(), lbl, ts_ms)
                             }
-                        }
-
-                        if !active_tracker.in_lobby() {
-                            let pt0 = Instant::now();
-                            let rows = parser.parse_frame(&frame, &icons, &ocr, Some(&mut logger), ts_ms);
-                            if check_ppocr_runtime_error(&ocr, &mut parser, &mut logger) {
+                            VideoFrameRead::Eof => {
+                                video = None;
+                                video_finished = true;
+                                video_error = None;
                                 force_push = true;
+                                logger.line(&format!(
+                                    "VIDEO_DONE file={video_label} events={} teams={}",
+                                    tracker.events.len(),
+                                    tracker.build_teams(video_clock_ms).len()
+                                ));
+                                custom_sleep_ms = Some(120);
+                                let lbl = if is_en {
+                                    format!("VIDEO FINISHED · {}", video_label)
+                                } else {
+                                    format!("ВИДЕО ЗАВЕРШЕНО · {}", video_label)
+                                };
+                                ("waiting".to_string(), lbl, video_clock_ms)
                             }
-                            parse_us_since_stats += pt0.elapsed().as_micros() as u64;
-                            frames_since_stats += 1;
-                            if active_tracker.ingest_capture(&rows, &parser.knock_badges, ts_ms) {
-                                changed = true;
+                            VideoFrameRead::Error(err) => {
+                                video = None;
+                                video_finished = true;
+                                video_error = Some(err.clone());
+                                force_push = true;
+                                logger.line(&format!(
+                                    "VIDEO_ERR file={video_label} err={err} events={} teams={}",
+                                    tracker.events.len(),
+                                    tracker.build_teams(video_clock_ms).len()
+                                ));
+                                let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
+                                    "video_error",
+                                    err,
+                                )));
+                                custom_sleep_ms = Some(120);
+                                let lbl = if is_en {
+                                    format!("VIDEO ERROR · {}", video_label)
+                                } else {
+                                    format!("ОШИБКА ВИДЕО · {}", video_label)
+                                };
+                                ("error".to_string(), lbl, video_clock_ms)
                             }
                         }
-                        custom_sleep_ms = Some(if video_speed <= 0.0 { 10 } else { 20 });
-                        let sec = ts_ms / 1000;
+                    }
+                } else {
+                    custom_sleep_ms = Some(120);
+                    if video_error.is_some() {
                         let lbl = if is_en {
-                            format!("VIDEO · {} ({:02}:{:02})", video_label, sec / 60, sec % 60)
+                            format!("VIDEO ERROR · {}", video_label)
                         } else {
-                            format!("ВИДЕО · {} ({:02}:{:02})", video_label, sec / 60, sec % 60)
+                            format!("ОШИБКА ВИДЕО · {}", video_label)
                         };
-                        ("video".to_string(), lbl, ts_ms)
+                        ("error".to_string(), lbl, video_clock_ms)
                     } else {
-                        video = None;
-                        video_finished = true;
-                        force_push = true;
-                        logger.line(&format!(
-                            "VIDEO_DONE file={video_label} events={} teams={}",
-                            tracker.events.len(),
-                            tracker.build_teams(video_clock_ms).len()
-                        ));
-                        custom_sleep_ms = Some(120);
                         let lbl = if is_en {
                             format!("VIDEO FINISHED · {}", video_label)
                         } else {
@@ -3992,14 +4269,6 @@ fn worker_loop(
                         };
                         ("waiting".to_string(), lbl, video_clock_ms)
                     }
-                } else {
-                    custom_sleep_ms = Some(120);
-                    let lbl = if is_en {
-                        format!("VIDEO FINISHED · {}", video_label)
-                    } else {
-                        format!("ВИДЕО ЗАВЕРШЕНО · {}", video_label)
-                    };
-                    ("waiting".to_string(), lbl, video_clock_ms)
                 }
             }
             _ => {
@@ -4084,6 +4353,19 @@ fn worker_loop(
             && last_archive_retry.elapsed() >= Duration::from_secs(15)
         {
             flush_archive_backups(&base_dir, &archive_dir, &mut unsaved_archive_backups, &mut logger);
+            if preserve_stale_session_file
+                && !unsaved_archive_backups.memory_only
+                && unsaved_archive_backups.records.is_empty()
+            {
+                let live_ref = live_tracker.as_ref().unwrap_or(&tracker);
+                if pending_session.is_none()
+                    && live_ref.events.is_empty()
+                    && live_ref.proposed_match.is_none()
+                {
+                    clear_session_state(&base_dir);
+                }
+                preserve_stale_session_file = false;
+            }
             last_archive_retry = Instant::now();
         }
         if mode != "video"
@@ -4094,7 +4376,8 @@ fn worker_loop(
             && last_archive_save.elapsed() >= Duration::from_secs(15)
         {
             match save_match_record(&archive_dir, &tracker, logical_now_ms) {
-                Ok(_) => {
+                Ok(saved) => {
+                    sync_saved_archive_key(&mut tracker, &saved);
                     archive_dirty = false;
                 }
                 Err(e) => {
@@ -5348,7 +5631,7 @@ mod tests {
 
         let mut fresh_t = MatchTracker::new(2);
         let mut backups = ArchiveBackups::default();
-        let mut pend = restore_startup_session(
+        let (mut pend, startup_err) = restore_startup_session(
             &root,
             &archive_dir,
             &settings,
@@ -5357,6 +5640,7 @@ mod tests {
             &mut logger,
             now,
         );
+        assert!(startup_err.is_none());
         flush_archive_backups(&root, &archive_dir, &mut backups, &mut logger);
         assert!(fresh_t.events.is_empty(), "stale week-old unbound events must not load into tracker");
         assert!(fresh_t.started_at_unix.is_none());
@@ -5414,7 +5698,7 @@ mod tests {
         )
         .unwrap();
         let mut quick_t = MatchTracker::new(2);
-        let _ = restore_startup_session(
+        let (_, quick_err) = restore_startup_session(
             &root,
             &archive_dir,
             &settings,
@@ -5423,6 +5707,7 @@ mod tests {
             &mut logger,
             now,
         );
+        assert!(quick_err.is_none());
         assert_eq!(quick_t.events.len(), 1, "fresh unbound events must still restore");
 
         // 2) Lobby finish in video mode saves review (without overwriting live match) and keeps events on error
@@ -5544,6 +5829,194 @@ mod tests {
                 .all(|m| m.match_id != "xdel77"),
             "deleted merged match must not reappear"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn regression_v0991_recovery_delete_and_shutdown_queue() {
+        let root = std::env::temp_dir().join(format!(
+            "pubg_matchlog_v0991_main_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let archive_dir = root.join("matches");
+        fs::create_dir_all(&root).unwrap();
+        let settings = AppSettings {
+            archive_matches_enabled: true,
+            ..AppSettings::default()
+        };
+        let mut logger = DebugLogger::new(&root, false, false);
+        let now = now_unix_secs();
+
+        // Item 1: fresh unbound root session (no Match ID) restores its events on restart
+        {
+            let mut unb = MatchTracker::new(2);
+            unb.started_at_unix = Some(now.saturating_sub(30));
+            let r = make_row(1, "LocalHero", 5, "PreBindVictim");
+            unb.ingest_frame(std::slice::from_ref(&r), 1_000);
+            unb.ingest_frame(&[r], 1_250);
+            save_session_state(&root, &unb).unwrap();
+
+            let mut restored = MatchTracker::new(2);
+            let mut bk = ArchiveBackups::default();
+            let (pend, toast) = restore_startup_session(
+                &root, &archive_dir, &settings, &mut restored, &mut bk, &mut logger, now,
+            );
+            assert!(pend.is_none());
+            assert!(toast.is_none());
+            assert_eq!(restored.events.len(), 1);
+            assert_eq!(restored.events[0].victim_name, "PreBindVictim");
+
+            // Stale (>6h) unbound root archives separately instead of polluting next game
+            let mut stale = MatchTracker::new(2);
+            let (pend_s, toast_s) = restore_startup_session(
+                &root, &archive_dir, &settings, &mut stale, &mut bk, &mut logger, now + 7 * 3600,
+            );
+            assert!(pend_s.is_none());
+            assert!(toast_s.is_none());
+            assert!(stale.events.is_empty());
+            flush_archive_backups(&root, &archive_dir, &mut bk, &mut logger);
+            assert!(crate::match_store::load_all_matches(&archive_dir)
+                .iter()
+                .any(|m| m.events.iter().any(|e| e.victim_name == "PreBindVictim")));
+        }
+
+        // Item 2: stale 3-match unconfirmed chain A -> B -> C archives ALL 3 matches
+        let chain_dir = root.join("chain_matches");
+        let make_bound_node = |id: &str, vic: &str, ts: u64| {
+            let mut t = MatchTracker::new(2);
+            t.current_match_id = Some(id.into());
+            t.started_at_unix = Some(ts);
+            let r = make_row(1, "LocalHero", 5, vic);
+            t.ingest_frame(std::slice::from_ref(&r), 1_000);
+            t.ingest_frame(&[r], 1_250);
+            let mut s = crate::match_store::SessionState::from_tracker(&t);
+            s.updated_at_unix = ts + 60;
+            s
+        };
+        let old_ts = now.saturating_sub(7 * 3600);
+        let mut s_a = make_bound_node("chn111", "ChainVicA", old_ts);
+        let mut s_b = make_bound_node("chn222", "ChainVicB", old_ts + 300);
+        let s_c = make_bound_node("chn333", "ChainVicC", old_ts + 600);
+        s_b.unbound = Some(Box::new(s_c));
+        s_a.unbound = Some(Box::new(s_b));
+        fs::write(
+            root.join("session_state.json"),
+            serde_json::to_string_pretty(&s_a).unwrap(),
+        )
+        .unwrap();
+        {
+            let mut t = MatchTracker::new(2);
+            let mut bk = ArchiveBackups::default();
+            let (pend, toast) = restore_startup_session(
+                &root, &chain_dir, &settings, &mut t, &mut bk, &mut logger, now,
+            );
+            assert!(pend.is_none());
+            assert!(toast.is_none());
+            assert!(!root.join("session_state.json").exists());
+            flush_archive_backups(&root, &chain_dir, &mut bk, &mut logger);
+            let all = crate::match_store::load_all_matches(&chain_dir);
+            for expected in ["ChainVicA", "ChainVicB", "ChainVicC"] {
+                assert!(
+                    all.iter().any(|m| m.events.iter().any(|e| e.victim_name == expected)),
+                    "missing {expected} from archived 3-match chain"
+                );
+            }
+        }
+
+        // Item 3: when both backup queue and pending_matches fail, session_state.json is preserved,
+        // warning toast is returned, and retrying later archives cleanly without duplicates.
+        let fail_root = root.join("fail_backup");
+        let fail_arch = fail_root.join("matches");
+        fs::create_dir_all(&fail_root).unwrap();
+        let mut f_a = make_bound_node("fal111", "FailVicA", old_ts);
+        let f_b = make_bound_node("fal222", "FailVicB", old_ts + 300);
+        f_a.unbound = Some(Box::new(f_b));
+        let sess_path = fail_root.join("session_state.json");
+        fs::write(&sess_path, serde_json::to_string_pretty(&f_a).unwrap()).unwrap();
+        // Block both unsaved_archive_backup.json (as dir) and pending_matches (as file)
+        fs::create_dir_all(fail_root.join("unsaved_archive_backup.json")).unwrap();
+        fs::write(fail_root.join("pending_matches"), "blocker").unwrap();
+        {
+            let mut t = MatchTracker::new(2);
+            let mut bk = ArchiveBackups::default();
+            let (pend, toast) = restore_startup_session(
+                &fail_root, &fail_arch, &settings, &mut t, &mut bk, &mut logger, now,
+            );
+            assert!(pend.is_none());
+            assert_eq!(toast.as_ref().map(|n| n.code.as_str()), Some("archive_error"));
+            assert!(sess_path.is_file(), "session_state.json must NOT be deleted on backup failure");
+            assert_eq!(bk.records.len(), 2);
+
+            // Unblock storage and retry startup recovery: both archive with no duplicates
+            fs::remove_dir(fail_root.join("unsaved_archive_backup.json")).unwrap();
+            fs::remove_file(fail_root.join("pending_matches")).unwrap();
+            let mut t2 = MatchTracker::new(2);
+            let mut bk2 = ArchiveBackups::default();
+            let (_, toast2) = restore_startup_session(
+                &fail_root, &fail_arch, &settings, &mut t2, &mut bk2, &mut logger, now,
+            );
+            assert!(toast2.is_none());
+            assert!(!sess_path.exists());
+            flush_archive_backups(&fail_root, &fail_arch, &mut bk2, &mut logger);
+            let archived = crate::match_store::load_all_matches(&fail_arch);
+            assert_eq!(archived.len(), 2);
+        }
+
+        // Item 4: deleting a video match with same date & ID must NOT match/reset the live monitor tracker;
+        // deleting the live match's `_d` key DOES match it.
+        let del_arch = root.join("del_matches");
+        let mut vod = MatchTracker::new(2);
+        vod.use_absolute_ts = true;
+        vod.current_match_id = Some("sam444".into());
+        vod.started_at_unix = Some(now);
+        let rv = make_row(1, "LocalHero", 5, "VodTarget");
+        vod.ingest_frame(std::slice::from_ref(&rv), 1_000);
+        vod.ingest_frame(&[rv], 1_250);
+        let vod_path = save_match_record(&del_arch, &vod, 5_000).unwrap();
+
+        let mut live = MatchTracker::new(2);
+        live.current_match_id = Some("sam444".into());
+        live.started_at_unix = Some(now);
+        let rl = make_row(1, "LocalHero", 6, "LiveTarget");
+        live.ingest_frame(std::slice::from_ref(&rl), 2_000);
+        live.ingest_frame(&[rl], 2_250);
+        let live_path = save_match_record(&del_arch, &live, 6_000).unwrap();
+        sync_saved_archive_key(&mut live, &live_path);
+        assert_ne!(vod_path, live_path);
+        let live_key = live_path.file_stem().unwrap().to_string_lossy().to_string();
+        assert!(live_key.starts_with("sam444_d"));
+
+        let date_str = unix_to_local_ymd(now);
+        let mut bk_del = ArchiveBackups::default();
+        let mut no_pend = None;
+        let deleted_vid = delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &date_str, "sam444",
+        )
+        .unwrap();
+        assert!(!vod_path.exists());
+        assert!(live_path.is_file());
+        assert!(
+            !live_tracker_matches_deleted(&live, &deleted_vid),
+            "deleting video must NOT reset live monitor tracker"
+        );
+        let deleted_live = delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &date_str, &live_key,
+        )
+        .unwrap();
+        assert!(
+            live_tracker_matches_deleted(&live, &deleted_live),
+            "deleting live match's `_d` file MUST match live tracker"
+        );
+
+        // Item 10: [FinishLobbyMatch, Shutdown] preserves FinishLobbyMatch before Shutdown
+        let mut cmds = vec![WorkerCmd::FinishLobbyMatch, WorkerCmd::Shutdown];
+        assert!(filter_queued_commands_for_shutdown(&mut cmds));
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(cmds[0], WorkerCmd::FinishLobbyMatch));
+        assert!(matches!(cmds[1], WorkerCmd::Shutdown));
 
         let _ = fs::remove_dir_all(&root);
     }

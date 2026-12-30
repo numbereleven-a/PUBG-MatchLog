@@ -295,3 +295,33 @@ const teamOnlyConfirmedUnk = estimate({
 const proj10Confirmed = teamOnlyConfirmedUnk.teams.find(t => t.id === 10);
 assert.equal(proj10Confirmed.confirmed_unknown_alive, true);
 assert.equal(proj10Confirmed.knocked_count, 1);
+
+// Reset Log keeps scoreboard totals and opponent confirmation while hiding cleared cards.
+const badgeBeforeReset = {team: 35, slot: null, at_ms: 1500, in_feed: true};
+const badgeAfterReset = {team: 35, slot: null, at_ms: 1500, in_feed: false};
+const beforeReset = estimate({
+  team_size: 2,
+  teams: [squad],
+  feed_teams: null,
+  enemy_evidence: {cap: 1, confirmed_count: 1, sightings: [badgeBeforeReset]},
+});
+const afterReset = estimate({
+  team_size: 2,
+  teams: [squad],
+  feed_teams: [],
+  enemy_evidence: {cap: 1, confirmed_count: 1, sightings: [badgeAfterReset]},
+});
+assert.equal(beforeReset.teams.length, 2);
+assert.equal(afterReset.teams.length, 2);
+assert.equal(beforeReset.seen, 1);
+assert.equal(afterReset.seen, 1);
+assert.ok(afterReset.teams.some(t => t.id === 35));
+assert.deepEqual(afterReset.feed, []);
+// A new post-reset badge knock brings #35 back into the visible feed cards.
+const afterNewKnock = estimate({
+  team_size: 2,
+  teams: [squad],
+  feed_teams: [],
+  enemy_evidence: {cap: 1, confirmed_count: 1, sightings: [{team: 35, slot: null, at_ms: 11000, in_feed: true}]},
+});
+assert.deepEqual(afterNewKnock.feed.map(t => t.id), [35]);

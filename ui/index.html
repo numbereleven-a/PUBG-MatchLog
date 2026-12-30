@@ -98,6 +98,12 @@
       letter-spacing: 0.02em;
     }
     .title { font-weight: 700; font-size: 14px; }
+    #headerUpdate { font-size: 11px; padding: 1px 7px; white-space: nowrap; }
+    #headerUpdate.header-update-muted { color: var(--muted); background: transparent; border: 1px solid transparent; font-weight: 500; }
+    #headerUpdate.header-update-muted:hover { color: var(--fg); background: var(--secondary); border-color: var(--border); }
+    #headerUpdate.header-update-avail { border: 1px solid rgba(250, 204, 21, 0.9); background: rgba(242, 169, 0, 0.28); color: #fde047; font-weight: 700; box-shadow: 0 0 10px rgba(242, 169, 0, 0.42); }
+    #headerUpdate.header-update-avail:hover { background: rgba(242, 169, 0, 0.40); color: #fef08a; box-shadow: 0 0 14px rgba(242, 169, 0, 0.6); }
+    #headerUpdate:disabled { opacity: 0.65; cursor: wait; }
     .sub { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
     .controls-row { padding-top: 8px; border-top: 1px solid var(--border); }
     .seg {
@@ -958,7 +964,10 @@
         <div class="brand" style="min-width:0;">
           <div class="logo">ML</div>
           <div style="min-width:0;">
-            <div class="title">PUBG-MatchLog</div>
+            <div class="row-left">
+              <span class="title">PUBG-MatchLog</span>
+              <button id="headerUpdate" class="btn header-update-muted" onclick="handleHeaderUpdateClick()"></button>
+            </div>
             <div id="perfSub" class="sub">Инициализация...</div>
           </div>
         </div>
@@ -1458,6 +1467,7 @@
             </div>
             <div class="set-ctrl">
               <button id="swUpdates" class="switch" role="switch" aria-checked="true" data-i18n-title="setUpdatesName" onclick="patchSettings({check_for_updates: !snap.settings.check_for_updates})"></button>
+              <button id="btnCheckUpdates" class="btn btn-sm" onclick="checkForUpdates(true)">Check</button>
               <button id="updatesLink" class="btn btn-sm" hidden data-i18n="btnOpenExt" onclick="openExternalUrl(RELEASES_PAGE)">Open ↗</button>
             </div>
           </div>
@@ -2116,8 +2126,16 @@
         setKnockName: 'Таймер авто-снятия нока',
         setKnockDesc: 'Через сколько секунд снимать мигающий НОК без нового события (в PUBG 1-й нок длится до 100 с)',
         setUpdatesName: 'Проверять обновления при запуске',
-        updatesPrivate: 'Проверка станет доступна после открытия репозитория.',
+        updateBadge: 'Доступна',
         updatesAvailable: 'Доступна версия',
+        updatesLatest: 'Установлена последняя версия',
+        updatesLatestShort: 'Последняя версия',
+        updatesChecking: 'Проверка...',
+        updatesCheckingLong: 'Проверка обновлений...',
+        updatesCheckHeader: 'Проверить обновления',
+        updatesCheckErr: 'Не удалось проверить обновления',
+        updatesClickToCheck: 'Нажмите, чтобы проверить обновления вручную',
+        btnCheckUpdates: 'Проверить',
         grpDiag: 'Логи, диагностика и о программе',
         setDbgLogName: 'Отладочный лог сессии (logs/session_*.log, ротация 20 файлов)',
         setDbgFramesName: 'Сохранять кадры промахов (logs/frames/)',
@@ -2472,8 +2490,16 @@
         setKnockName: 'Knock Auto-Clear Timeout',
         setKnockDesc: 'Seconds before a blinking KNOCK resets to alive without a new event (PUBG 1st knock lasts up to 100s)',
         setUpdatesName: 'Check for updates at startup',
-        updatesPrivate: 'Checks will be available when the repository is public.',
+        updateBadge: 'Update',
         updatesAvailable: 'New version available',
+        updatesLatest: 'You have the latest version',
+        updatesLatestShort: 'Latest version',
+        updatesChecking: 'Checking...',
+        updatesCheckingLong: 'Checking for updates...',
+        updatesCheckHeader: 'Check updates',
+        updatesCheckErr: 'Failed to check for updates',
+        updatesClickToCheck: 'Click to check for updates manually',
+        btnCheckUpdates: 'Check',
         grpDiag: 'Logs, Diagnostics & About',
         setDbgLogName: 'Extended Session Log (logs/session_*.log, keeps last 20)',
         setDbgFramesName: 'Save Missed Row Frames (logs/frames/)',
@@ -3064,7 +3090,10 @@
         cancelConfirmation();
       }
       if (Object.prototype.hasOwnProperty.call(partial, 'check_for_updates') && !next.check_for_updates) {
-        updateController?.abort();
+        if (!updateCheckManual) {
+          updateController?.abort();
+          if (updateState === 'checking') updateState = 'idle';
+        }
       }
       render(true);
       sendIpc({ cmd: 'update_settings', settings: next, settings_rev: ui.settingsRev });
@@ -3444,11 +3473,12 @@
     function setSort(s) { patchSettings({ default_sort: s }); }
     function selectTeam(id) { if (id === 0) return; ui.selectedTeam = (ui.selectedTeam === id) ? null : id; render(true); }
 
-    const PUBLIC_UPDATES_ENABLED = true;
     const RELEASES_PAGE = 'https://github.com/numbereleven-a/PUBG-MatchLog/releases/latest';
     const RELEASES_API = 'https://api.github.com/repos/numbereleven-a/PUBG-MatchLog/releases/latest';
     let updateAttempted = false;
     let updateController = null;
+    let updateCheckManual = false;
+    let updateState = 'idle'; // 'idle' | 'checking' | 'available' | 'latest' | 'error'
     let availableUpdate = '';
 
     function isNewerRelease(tag, current) {
@@ -3459,34 +3489,130 @@
       return different >= 0 && latest[different] > installed[different];
     }
 
-    async function checkForUpdatesAtStartup() {
-      if (!snap.settings?.check_for_updates) {
-        updateController?.abort();
+    function handleHeaderUpdateClick() {
+      if (updateState === 'available' && availableUpdate) {
+        openExternalUrl(RELEASES_PAGE);
+      } else {
+        void checkForUpdates(true);
+      }
+    }
+
+    function renderUpdateNotice() {
+      const badge = document.getElementById('headerUpdate');
+      const statusEl = document.getElementById('updateStatus');
+      const linkEl = document.getElementById('updatesLink');
+      const checkBtn = document.getElementById('btnCheckUpdates');
+      const sig = `${curLang()}|${updateState}|${availableUpdate}`;
+      if (badge.dataset.sig === sig) return;
+      badge.dataset.sig = sig;
+
+      const isAvailable = updateState === 'available' && Boolean(availableUpdate);
+      const isChecking = updateState === 'checking';
+      badge.hidden = false;
+      badge.disabled = isChecking;
+      if (checkBtn) {
+        checkBtn.disabled = isChecking;
+        checkBtn.textContent = isChecking ? tr('updatesChecking') : tr('btnCheckUpdates');
+      }
+      if (isAvailable) {
+        const status = tr('updatesAvailable') + ' ' + availableUpdate;
+        badge.className = 'btn-gold header-update-avail';
+        badge.title = status;
+        badge.textContent = tr('updateBadge') + ' ' + availableUpdate + ' ↗';
+        statusEl.textContent = status;
+        linkEl.hidden = false;
+      } else if (isChecking) {
+        badge.className = 'btn header-update-muted';
+        badge.title = tr('updatesCheckingLong');
+        badge.textContent = tr('updatesChecking');
+        statusEl.textContent = tr('updatesCheckingLong');
+        linkEl.hidden = true;
+      } else if (updateState === 'latest') {
+        badge.className = 'btn header-update-muted';
+        badge.title = tr('updatesLatest') + ' · ' + tr('updatesClickToCheck');
+        badge.textContent = '✓ ' + tr('updatesLatestShort');
+        statusEl.textContent = tr('updatesLatest');
+        linkEl.hidden = true;
+      } else if (updateState === 'error') {
+        badge.className = 'btn header-update-muted';
+        badge.title = tr('updatesCheckErr') + ' · ' + tr('updatesClickToCheck');
+        badge.textContent = '↻ ' + tr('updatesCheckHeader');
+        statusEl.textContent = tr('updatesCheckErr');
+        linkEl.hidden = true;
+      } else {
+        badge.className = 'btn header-update-muted';
+        badge.title = tr('updatesClickToCheck');
+        badge.textContent = '↻ ' + tr('updatesCheckHeader');
+        statusEl.textContent = '';
+        linkEl.hidden = true;
+      }
+    }
+
+    async function checkForUpdates(manual = false) {
+      if (!snap.version) return;
+      if (!manual) {
+        if (updateAttempted) return;
+        updateAttempted = true;
+        if (!snap.settings?.check_for_updates) {
+          renderUpdateNotice();
+          return;
+        }
+      } else if (updateState === 'checking') {
         return;
       }
-      if (!PUBLIC_UPDATES_ENABLED || updateAttempted || !snap.version) return;
-      updateAttempted = true;
+      updateController?.abort();
       const controller = new AbortController();
       updateController = controller;
+      updateCheckManual = manual;
+      updateState = 'checking';
+      renderUpdateNotice();
       const timeout = setTimeout(() => controller.abort(), 5000);
       try {
         const response = await fetch(RELEASES_API, {
-          signal: controller.signal, credentials: 'omit', redirect: 'error'
+          signal: controller.signal, credentials: 'omit', redirect: 'error', cache: 'no-store'
         });
-        if (!response.ok) return;
+        if (!response.ok) throw new Error('HTTP ' + response.status);
         const release = await response.json();
-        if (!controller.signal.aborted && snap.settings?.check_for_updates
-            && !release.draft && !release.prerelease
-            && typeof release.tag_name === 'string' && isNewerRelease(release.tag_name, snap.version)) {
-          availableUpdate = release.tag_name;
-          renderSettings();
-          showToast(tr('updatesAvailable') + ' ' + availableUpdate, 'ok');
+        if (controller.signal.aborted) return;
+        if (!manual && !snap.settings?.check_for_updates) {
+          updateState = 'idle';
+          renderUpdateNotice();
+          return;
+        }
+        if (!release.draft && !release.prerelease && typeof release.tag_name === 'string') {
+          if (isNewerRelease(release.tag_name, snap.version)) {
+            availableUpdate = 'v' + release.tag_name.replace(/^v/, '');
+            updateState = 'available';
+            renderUpdateNotice();
+            showToast(tr('updatesAvailable') + ' ' + availableUpdate, 'ok');
+          } else {
+            availableUpdate = '';
+            updateState = 'latest';
+            renderUpdateNotice();
+            if (manual) showToast(tr('updatesLatest'), 'ok');
+          }
+        } else {
+          availableUpdate = '';
+          updateState = 'latest';
+          renderUpdateNotice();
+          if (manual) showToast(tr('updatesLatest'), 'ok');
         }
       } catch {
-        // Offline, timeout, and unavailable releases must not interrupt capture.
+        if (controller.signal.aborted && !manual && !snap.settings?.check_for_updates) {
+          updateState = 'idle';
+          renderUpdateNotice();
+          return;
+        }
+        availableUpdate = '';
+        updateState = 'error';
+        renderUpdateNotice();
+        if (manual) showToast(tr('updatesCheckErr'), 'warn');
       } finally {
         clearTimeout(timeout);
-        updateController = null;
+        if (updateController === controller) {
+          updateController = null;
+          updateCheckManual = false;
+        }
       }
     }
 
@@ -3530,7 +3656,7 @@
       }
       render(false);
       notifyWatchedPlayers();
-      void checkForUpdatesAtStartup();
+      if (!updateAttempted && snap.version && snap.settings) void checkForUpdates(false);
       if (ui.activeTab === 'analytics' && prevArchiveDir && snap.archive_dir_resolved && snap.archive_dir_resolved !== prevArchiveDir) {
         loadAnalytics();
       }
@@ -3658,34 +3784,60 @@
       const {sightings, confirmed_count: count} = data.enemy_evidence;
       const reliable = count != null;
       const cards = new Map(teams.map(t => [t.id, t]));
-      const named = new Set(), attackers = new Map(), activity = new Map();
-      for (const {team, slot, at_ms} of sightings || []) {
+      const named = new Set(), attackers = new Map(), feedAttackers = new Map();
+      const feedTeamsVisible = new Set();
+      const activity = new Map(), feedActivity = new Map();
+      for (const {team, slot, at_ms, in_feed} of sightings || []) {
         activity.set(team, Math.max(activity.get(team) ?? 0, at_ms));
-        if (slot == null) attackers.set(team, at_ms);
-        else named.add(`${team}/${slot}`);
+        if (in_feed !== false) {
+          feedActivity.set(team, Math.max(feedActivity.get(team) ?? 0, at_ms));
+        }
+        if (slot == null) {
+          attackers.set(team, at_ms);
+          if (in_feed !== false) feedAttackers.set(team, at_ms);
+        } else {
+          named.add(`${team}/${slot}`);
+          if (in_feed === true) feedTeamsVisible.add(team);
+        }
       }
       if (reliable && activity.size) {
-        for (const list of feed === teams ? [teams] : [teams, feed]) {
-          for (const [i, t] of list.entries()) {
-            const at = activity.get(t.id);
-            if (at > t.last_activity_ms) list[i] = {...t, last_activity_ms: at};
+        for (const [i, t] of teams.entries()) {
+          const at = activity.get(t.id);
+          if (at > t.last_activity_ms) teams[i] = {...t, last_activity_ms: at};
+        }
+        if (feed !== teams && feedActivity.size) {
+          for (const [i, t] of feed.entries()) {
+            const at = feedActivity.get(t.id);
+            if (at > t.last_activity_ms) feed[i] = {...t, last_activity_ms: at};
           }
         }
       }
       // A conflict prevents exclusion, but every observed badge remains a candidate.
+      const emptyCard = (id, at) => ({id, is_mine: false, players: [], total_kills: 0, last_activity_ms: at, knocked_count: 0,
+        unknown_slots: 1, estimated_alive: 1, dead_count: 0,
+        category: !reliable ? 'uncertain' : data.team_size === 1 ? 'alive' : 'mixed',
+        confirmed_unknown_alive: reliable});
       for (const [id, at] of attackers) {
         // Only a new team needs a temporary card. Existing cards keep their
         // normal status until the grid exceeds the number of available slots.
-        const empty = {id, is_mine: false, players: [], total_kills: 0, last_activity_ms: at, knocked_count: 0,
-          unknown_slots: 1, estimated_alive: 1, dead_count: 0,
-          category: !reliable ? 'uncertain' : data.team_size === 1 ? 'alive' : 'mixed',
-          confirmed_unknown_alive: reliable};
-        if (!cards.has(id)) teams.push(empty);
-        if (feed !== teams && !feed.some(t => t.id === id)) {
+        if (!cards.has(id)) teams.push(emptyCard(id, at));
+        if (feed !== teams && feedAttackers.has(id) && !feed.some(t => t.id === id)) {
           // A badge can bring a team back before its first scored row since Reset Log.
           const previous = cards.get(id);
-          feed.push(previous ? {...previous, total_kills: 0, last_activity_ms: at,
-            players: previous.players.map(p => ({...p, kills: 0, knocks: 0, weapon: null}))} : empty);
+          const feedAt = feedAttackers.get(id);
+          feed.push(previous ? {...previous, total_kills: 0, last_activity_ms: feedAt,
+            players: previous.players.map(p => ({...p, kills: 0, knocks: 0, weapon: null}))} : emptyCard(id, feedAt));
+        }
+      }
+      if (feed !== teams) {
+        for (const id of feedTeamsVisible) {
+          if (!feed.some(t => t.id === id)) {
+            const previous = cards.get(id);
+            if (previous) {
+              feed.push({...previous, total_kills: 0, last_activity_ms: feedActivity.get(id) ?? previous.last_activity_ms,
+                players: previous.players.map(p => ({...p, kills: 0, knocks: 0, weapon: null}))});
+            }
+          }
         }
       }
       const candidates = teams.reduce((n, t) => n + (t.is_mine ? 0 : t.estimated_alive), 0);
@@ -3858,6 +4010,7 @@
         vbar.classList.remove('show');
       }
 
+      renderUpdateNotice();
       const roster = snap.own_roster || [];
       let squadText = '';
       if (snap.my_team_id) squadText = ` · ${tr('mySquadTag')} #${snap.my_team_id}`;
@@ -4079,11 +4232,6 @@
       const updatesOn = st.check_for_updates !== false;
       updatesSwitch.classList.toggle('on', updatesOn);
       updatesSwitch.setAttribute('aria-checked', String(updatesOn));
-      const showUpdate = updatesOn && Boolean(availableUpdate);
-      document.getElementById('updateStatus').textContent = !updatesOn
-        ? ''
-        : (showUpdate ? tr('updatesAvailable') + ' ' + availableUpdate : (!PUBLIC_UPDATES_ENABLED ? tr('updatesPrivate') : ''));
-      document.getElementById('updatesLink').hidden = !showUpdate;
       document.getElementById('swCompact').classList.toggle('on', !!st.compact_mode);
       document.getElementById('swHideWiped').classList.toggle('on', !!st.hide_wiped_teams);
       document.getElementById('swDbgLog').classList.toggle('on', !!st.debug_log_enabled);

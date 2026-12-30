@@ -1060,6 +1060,14 @@ fn resize_rgb_bilinear(src: Vec<u8>, sw: usize, sh: usize, dst_w: usize, dst_h: 
     }
 }
 
+/// Outcome of reading the next decoded frame from `ffmpeg`.
+#[derive(Debug)]
+pub enum VideoFrameRead {
+    Frame(u64, RoiFrame),
+    Eof,
+    Error(String),
+}
+
 /// Streams normalized 600x264 RGB24 ROI frames from an MP4/MKV video file via ffmpeg.
 pub struct VideoCapturer {
     child: Child,
@@ -1072,11 +1080,26 @@ pub struct VideoCapturer {
 impl VideoCapturer {
     pub fn open_with_first_frame(video_path: &Path, fps: f64, start_sec: u64) -> Result<Self, String> {
         let mut video = Self::open_at(video_path, fps, start_sec)?;
-        let frame = video.next_frame().ok_or_else(|| {
-            format!("FFmpeg could not decode a video frame at {start_sec}s.")
-        })?;
+        let frame = match video.next_frame() {
+            VideoFrameRead::Frame(ts, f) => (ts, f),
+            VideoFrameRead::Eof => {
+                return Err(format!("FFmpeg could not decode a video frame at {start_sec}s."));
+            }
+            VideoFrameRead::Error(e) => return Err(e),
+        };
         video.first_frame = Some(frame);
         Ok(video)
+    }
+
+    #[cfg(test)]
+    fn from_child(child: Child, fps: f64) -> Self {
+        Self {
+            child,
+            fps,
+            start_ms: 0,
+            frame_index: 0,
+            first_frame: None,
+        }
     }
 
     pub fn open(video_path: &Path, fps: f64) -> Result<Self, String> {
@@ -1148,27 +1171,67 @@ impl VideoCapturer {
         self.fps
     }
 
-    pub fn next_frame(&mut self) -> Option<(u64, RoiFrame)> {
-        if let Some(frame) = self.first_frame.take() {
-            return Some(frame);
+    pub fn next_frame(&mut self) -> VideoFrameRead {
+        if let Some((ts_ms, frame)) = self.first_frame.take() {
+            return VideoFrameRead::Frame(ts_ms, frame);
         }
-        let stdout = self.child.stdout.as_mut()?;
+        let Some(mut stdout) = self.child.stdout.take() else {
+            return VideoFrameRead::Eof;
+        };
         let mut buf = vec![0u8; ROI_W * FULL_ROI_H * 3];
-        if stdout.read_exact(&mut buf).is_err() {
-            return None;
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            match stdout.read(&mut buf[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    drop(stdout);
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return VideoFrameRead::Error(format!("Video read error: {e}"));
+                }
+            }
         }
-        let ts_ms = self
-            .start_ms
-            .saturating_add(((self.frame_index as f64 / self.fps) * 1000.0) as u64);
-        self.frame_index += 1;
-        Some((
-            ts_ms,
-            RoiFrame {
-                width: ROI_W,
-                height: FULL_ROI_H,
-                rgb: buf,
-            },
-        ))
+        if filled == buf.len() {
+            self.child.stdout = Some(stdout);
+            let ts_ms = self
+                .start_ms
+                .saturating_add(((self.frame_index as f64 / self.fps) * 1000.0) as u64);
+            self.frame_index += 1;
+            return VideoFrameRead::Frame(
+                ts_ms,
+                RoiFrame {
+                    width: ROI_W,
+                    height: FULL_ROI_H,
+                    rgb: buf,
+                },
+            );
+        }
+        drop(stdout);
+        let status = self.child.wait();
+        if filled > 0 {
+            let suffix = match status {
+                Ok(s) if !s.success() => match s.code() {
+                    Some(c) => format!(" (decoder exited with code {c})"),
+                    None => " (decoder terminated abnormally)".to_string(),
+                },
+                Err(e) => format!(" ({e})"),
+                _ => String::new(),
+            };
+            return VideoFrameRead::Error(format!(
+                "Incomplete video frame ({filled}/{} bytes){suffix}",
+                buf.len()
+            ));
+        }
+        match status {
+            Ok(s) if s.success() => VideoFrameRead::Eof,
+            Ok(s) => VideoFrameRead::Error(match s.code() {
+                Some(c) => format!("Video decoder exited with code {c}"),
+                None => "Video decoder terminated abnormally".to_string(),
+            }),
+            Err(e) => VideoFrameRead::Error(format!("Video decoder wait failed: {e}")),
+        }
     }
 }
 
@@ -1347,5 +1410,61 @@ mod tests {
         assert!(rw >= 1 && rh >= 1);
         let empty = resize_rgb_bilinear(Vec::new(), 0, 0, 4, 4);
         assert_eq!(empty.rgb.len(), 4 * 4 * 3);
+    }
+
+    #[test]
+    fn video_capturer_distinguishes_eof_truncated_frame_and_nonzero_exit() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let frame_bytes = ROI_W * FULL_ROI_H * 3;
+
+            // 1) Clean EOF (0 bytes + exit 0)
+            let child_eof = Command::new("cmd.exe")
+                .args(["/c", "exit", "0"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let mut cap_eof = VideoCapturer::from_child(child_eof, 4.0);
+            assert!(matches!(cap_eof.next_frame(), VideoFrameRead::Eof));
+
+            // 2) Truncated frame (partial bytes before EOF)
+            let child_trunc = Command::new("cmd.exe")
+                .args(["/c", "echo", "partial"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let mut cap_trunc = VideoCapturer::from_child(child_trunc, 4.0);
+            match cap_trunc.next_frame() {
+                VideoFrameRead::Error(msg) => assert!(msg.contains("Incomplete video frame"), "{msg}"),
+                other => panic!("expected truncated frame error, got {other:?}"),
+            }
+
+            // 3) One full frame followed by non-zero decoder exit code 7
+            let ps_script = format!(
+                "$s=[Console]::OpenStandardOutput();$b=New-Object byte[] {frame_bytes};$s.Write($b,0,$b.Length);$s.Flush();exit 7"
+            );
+            let child_err = Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command", &ps_script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .unwrap();
+            let mut cap_err = VideoCapturer::from_child(child_err, 4.0);
+            assert!(matches!(cap_err.next_frame(), VideoFrameRead::Frame(0, _)));
+            match cap_err.next_frame() {
+                VideoFrameRead::Error(msg) => assert!(msg.contains("code 7"), "{msg}"),
+                other => panic!("expected exit code 7 error, got {other:?}"),
+            }
+        }
     }
 }

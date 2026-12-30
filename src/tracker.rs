@@ -509,6 +509,13 @@ struct EnemySighting {
     slot: Option<usize>,
     victim: bool,
     at_ms: u64,
+    in_feed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum BoundaryHint {
+    Wall(std::time::Instant),
+    RecordingMs(u64),
 }
 
 pub(crate) const ROW_GAP_MS: u64 = 1_800;
@@ -684,7 +691,7 @@ pub struct MatchTracker {
     pub hud_alive: Option<u8>,
     pub min_hud_alive: Option<u8>,
     pub max_hud_alive: Option<u8>,
-    boundary_hint: Option<std::time::Instant>,
+    boundary_hint: Option<BoundaryHint>,
     boundary_alive: Option<AliveReadings>,
     // Two hits to enter and two misses to leave. Values 2 and 3 mean visible.
     lobby_samples: u8,
@@ -1527,8 +1534,26 @@ impl MatchTracker {
             .unwrap_or(nick)
     }
 
+    fn set_boundary_hint(&mut self, now_ms: u64) {
+        self.boundary_hint = Some(if self.use_absolute_ts {
+            BoundaryHint::RecordingMs(now_ms)
+        } else {
+            BoundaryHint::Wall(std::time::Instant::now())
+        });
+    }
+
+    pub fn set_capture_clock(&mut self, now_ms: u64) {
+        self.last_capture_ms = now_ms;
+    }
+
     fn has_boundary_hint(&self) -> bool {
-        self.boundary_hint.is_some_and(|t| t.elapsed().as_secs() < 180)
+        match self.boundary_hint {
+            Some(BoundaryHint::Wall(t)) => t.elapsed().as_secs() < 180,
+            Some(BoundaryHint::RecordingMs(ms)) => {
+                self.last_capture_ms >= ms && self.last_capture_ms.saturating_sub(ms) < 180_000
+            }
+            None => false,
+        }
     }
 
     pub fn observed_alive(&self) -> Option<u8> {
@@ -1551,6 +1576,14 @@ impl MatchTracker {
         }
         let current = self.observed_alive();
         let previous = self.last_alive_sample.filter(|&(_, at)| now_ms.saturating_sub(at) <= HUD_GAP_MS);
+        if previous.is_none()
+            && !self.in_lobby()
+            && self.last_alive_sample.is_some_and(|(_, at)| now_ms.saturating_sub(at) > HUD_GAP_MS)
+        {
+            self.last_alive_sample = None;
+            self.alive_since_ms = None;
+            self.alive_count_since_ms = None;
+        }
         let mut newly_explained_ids: Vec<u64> = Vec::new();
         let explained = previous.is_some_and(|(prev, at)| {
             if prev <= val || prev - val > 6 { return false; }
@@ -1615,7 +1648,7 @@ impl MatchTracker {
             if pending == val { since = at; }
         }
         if current != Some(val) {
-            self.apply_confirmed_alive(val);
+            self.apply_confirmed_alive(val, now_ms);
         } else {
             self.pending_alive = None;
         }
@@ -1634,14 +1667,14 @@ impl MatchTracker {
         self.last_alive_sample = Some((val, now_ms));
     }
 
-    fn apply_confirmed_alive(&mut self, val: u8) {
+    fn apply_confirmed_alive(&mut self, val: u8, now_ms: u64) {
         self.pending_alive = None;
         // The HUD can show the next game's population before its watermark is stable.
         // Keep both the outcome and the extrema of the previous game intact.
-        let jump = !self.use_absolute_ts && self.current_match_id.is_some()
+        let jump = self.current_match_id.is_some()
             && self.observed_alive().is_some_and(|n| val >= n.saturating_add(5));
         if jump {
-            self.boundary_hint = Some(std::time::Instant::now());
+            self.set_boundary_hint(now_ms);
         }
         let reading = AliveReadings { current: val, min: val, max: val };
         if let Some(counts) = self.boundary_alive.as_mut() {
@@ -1670,6 +1703,11 @@ impl MatchTracker {
     }
 
     pub fn observe_lobby(&mut self, visible: bool) -> bool {
+        self.observe_lobby_at(visible, self.last_capture_ms)
+    }
+
+    pub fn observe_lobby_at(&mut self, visible: bool, now_ms: u64) -> bool {
+        self.last_capture_ms = now_ms;
         let previous = self.lobby_samples;
         self.lobby_samples = match (previous, visible) {
             (0, true) => 1,
@@ -1678,7 +1716,7 @@ impl MatchTracker {
             _ => 0,
         };
         if self.in_lobby() && self.has_match_data() {
-            self.boundary_hint = Some(std::time::Instant::now());
+            self.set_boundary_hint(now_ms);
         }
         previous < 2 && self.in_lobby()
     }
@@ -2016,11 +2054,15 @@ impl MatchTracker {
             if read.recent(now_ms) {
                 return true;
             }
-            if read.hidden {
-                return read.event_id.zip(self.feed_from_id).is_some_and(|(id, cut)| id >= cut);
+            if read.hidden
+                && read.event_id.zip(self.feed_from_id).is_some_and(|(id, cut)| id >= cut)
+            {
+                return true;
             }
             // A late journal confirmation must keep its original observation time,
             // even if the HUD count changed while the name was still unreadable.
+            // Keep hidden reads while still inside the active ALIVE window so
+            // Reset Log preserves match-wide enemy evidence until normal expiry.
             !read.rejected && self.alive_since_ms.is_some_and(|since| {
                 (read.event_id.is_some() && read.last_ms >= since)
                     || (read.confirmed_badges.is_some() && read.first_ms >= since)
@@ -2189,7 +2231,6 @@ impl MatchTracker {
                 .enumerate()
                 .rev()
                 .take_while(move |(_, e)| e.at_ms >= since)
-                .filter(move |(_, e)| self.visible_in_feed(e.id))
         };
         let last_any_death = recent_indexed()
             .find(|(_, e)| e.action != "knock" && e.victim_team != mine)
@@ -2205,7 +2246,8 @@ impl MatchTracker {
                        resolved_slot: Option<usize>,
                        victim: bool,
                        at_ms: u64,
-                       on_us: bool| {
+                       on_us: bool,
+                       in_feed: bool| {
             if team == mine || implausible_badge(team, self.team_size) || at_ms < since {
                 return;
             }
@@ -2260,15 +2302,30 @@ impl MatchTracker {
                     return;
                 }
             }
-            let entry = sightings.entry((team, slot)).or_insert(EnemySighting { team, slot, victim, at_ms });
+            let entry = sightings.entry((team, slot)).or_insert(EnemySighting {
+                team,
+                slot,
+                victim,
+                at_ms,
+                in_feed,
+            });
             if at_ms > entry.at_ms {
-                *entry = EnemySighting { team, slot, victim, at_ms };
+                *entry = EnemySighting {
+                    team,
+                    slot,
+                    victim,
+                    at_ms,
+                    in_feed: entry.in_feed || in_feed,
+                };
+            } else if in_feed {
+                entry.in_feed = true;
             }
         };
         for (ev_idx, e) in recent_indexed().filter(|(_, e)| !e.is_wipe_credit) {
             let knock = e.action == "knock";
             let on_us = knock && e.victim_team == mine;
             let at = e.at_ms;
+            let visible = self.visible_in_feed(e.id);
             let ev_slots = slots.get(ev_idx);
             if let Some(team) = e.attacker_team {
                 if e.attacker_name.as_deref().is_some_and(|n| !is_weak_name(n)) {
@@ -2276,13 +2333,13 @@ impl MatchTracker {
                         .and_then(|s| s.attacker)
                         .filter(|&(t, _)| t == team)
                         .map(|(_, i)| i);
-                    add(team, Some(e), atk_slot, false, at, on_us);
+                    add(team, Some(e), atk_slot, false, at, on_us, visible);
                 } else if on_us && self.squad_knocks.iter().any(|r| {
                     // The linked journal identity owns the current victim team.
                     // A provisional badge may have changed since the three votes.
                     r.event_id == Some(e.id) && r.confirmed_badges.is_some_and(|(a, _)| a == team)
                 }) {
-                    add(team, None, None, false, at, true);
+                    add(team, None, None, false, at, true, visible);
                 }
             }
             if knock && !is_weak_name(&e.victim_name) {
@@ -2290,11 +2347,11 @@ impl MatchTracker {
                     .and_then(|s| s.victim)
                     .filter(|&(t, _)| t == e.victim_team)
                     .map(|(_, i)| i);
-                add(e.victim_team, Some(e), vic_slot, true, at, false);
+                add(e.victim_team, Some(e), vic_slot, true, at, false, visible);
             }
         }
         for r in &self.squad_knocks {
-            if r.hidden || r.rejected || r.event_id.is_some() {
+            if r.rejected || r.event_id.is_some() {
                 continue;
             }
             if let Some((team, victim)) = r.confirmed_badges {
@@ -2302,7 +2359,7 @@ impl MatchTracker {
                     .map(|p| self.victim_team(&p.row.victim_name, p.row.victim_team, p.row.attacker_team))
                     .unwrap_or(victim);
                 if target == mine {
-                    add(team, None, None, false, r.first_ms, true);
+                    add(team, None, None, false, r.first_ms, true, !r.hidden);
                 }
             }
         }
@@ -2315,8 +2372,12 @@ impl MatchTracker {
             let mut named = std::collections::BTreeSet::new();
             for s in selected.iter_mut().filter(|s| s.slot.is_some()) {
                 named.insert(s.team);
-                if let Some(anonymous) = sightings.get(&(s.team, None)) {
+                if let Some(anonymous) = sightings
+                    .get(&(s.team, None))
+                    .filter(|a| !current_only || a.at_ms >= current)
+                {
                     s.at_ms = s.at_ms.max(anonymous.at_ms);
+                    s.in_feed |= anonymous.in_feed;
                 }
             }
             selected.retain(|s| s.slot.is_some() || !named.contains(&s.team));
@@ -5827,6 +5888,17 @@ mod tests {
         teams
     }
 
+    fn feed_attackers(t: &MatchTracker) -> Vec<u8> {
+        let mut teams: Vec<_> = sightings(t)
+            .into_iter()
+            .filter(|s| !s.victim && s.in_feed)
+            .map(|a| a.team)
+            .collect();
+        teams.sort_unstable();
+        teams.dedup();
+        teams
+    }
+
     #[test]
     fn provisional_target_survives_badge_binding_and_short_name_finish() {
         let mut t = MatchTracker::new(2);
@@ -6118,7 +6190,8 @@ mod tests {
         t.clear_feed();
         for at in [2250, 2500, 2750] {
             t.ingest_capture(&[], &[(1, 35, 37)], at);
-            assert!(attackers(&t).is_empty());
+            assert_eq!(attackers(&t), [35], "Reset Log must keep match-wide enemy evidence");
+            assert!(feed_attackers(&t).is_empty(), "Reset Log must hide cleared badge from feed");
         }
         let mut hit = row(Some(35), Some("SilverFox"), 37, "BlueHeron", StatusKind::Knock, Some("M416"));
         hit.row_slot = 1;
@@ -6127,15 +6200,18 @@ mod tests {
         }
         assert_eq!(t.events.len(), 1);
         assert!(!t.visible_in_feed(t.events[0].id));
-        assert!(attackers(&t).is_empty());
+        assert_eq!(attackers(&t), [35]);
+        assert!(feed_attackers(&t).is_empty());
         for at in [6000, 6250, 6500] {
             t.ingest_capture(&[], &[(0, 35, 37)], at);
         }
-        assert!(attackers(&t).is_empty());
+        assert_eq!(attackers(&t), [35]);
+        assert!(feed_attackers(&t).is_empty());
         for at in [11000, 11250, 11500] {
             t.ingest_capture(&[], &[(0, 35, 37)], at);
         }
         assert_eq!(attackers(&t), [35]);
+        assert_eq!(feed_attackers(&t), [35]);
         assert!(!t.visible_in_feed(t.events[0].id));
     }
 
@@ -6158,7 +6234,8 @@ mod tests {
         assert_eq!(t.events.len(), 1);
         assert!(t.visible_in_feed(t.events[0].id));
         assert_eq!(t.events[0].at_ms, 2250);
-        assert_eq!(attackers(&t), [35]);
+        assert_eq!(attackers(&t), [33, 35]);
+        assert_eq!(feed_attackers(&t), [35]);
     }
 
     #[test]
@@ -6227,9 +6304,11 @@ mod tests {
         for ms in [3000, 3250] {
             t.ingest_capture(std::slice::from_ref(&old), &[(0, 25, 17), (1, 25, 17)], ms);
         }
-        assert!(attackers(&t).is_empty());
+        assert_eq!(attackers(&t), [25]);
+        assert!(feed_attackers(&t).is_empty());
         t.ingest_capture(&[], &[(0, 25, 17)], 3500);
         assert_eq!(attackers(&t), [25]);
+        assert_eq!(feed_attackers(&t), [25]);
         assert_eq!(sightings(&t)[0].at_ms, 3000);
         assert_eq!(t.events[0].last_seen_ms, Some(3250));
     }
@@ -8874,5 +8953,88 @@ mod tests {
         assert_eq!(total_card_kills, 3);
         let rival_card = rv_cards.iter().find(|c| c.id == 17).unwrap();
         assert_eq!(rival_card.total_kills, 2);
+    }
+
+    #[test]
+    fn regression_v0991_alive_expiry_reset_log_and_video_boundary() {
+        // Item 6: alternating unconfirmed ALIVE readings must expire stale evidence after HUD_GAP_MS
+        let mut t6 = MatchTracker::new(2);
+        t6.merge_detected_squad_slots(&[(0, "BlueHeron".into()), (1, "CedarWolf".into())]);
+        t6.my_team_id = Some(37);
+        t6.observe_hud(Some(3), None, 0);
+        t6.observe_hud(Some(3), None, 1_200);
+        for at in [1_500, 1_750, 2_000] {
+            t6.ingest_capture(&[], &[(0, 35, 37)], at);
+        }
+        assert_eq!(attackers(&t6), [35]);
+        for at in [2_400, 3_600, 4_800] {
+            t6.observe_hud(None, None, at);
+        }
+        assert_eq!(attackers(&t6), [35]);
+        for (i, val) in [2u8, 8, 2, 8, 2, 8, 2, 8].into_iter().enumerate() {
+            t6.observe_hud(Some(val), None, 6_000 + i as u64 * 1_200);
+            assert_eq!(t6.hud_alive, Some(3));
+            assert!(t6.alive_since_ms.is_none(), "stale Alive window must expire on unconfirmed OCR");
+            let (cards, events, slots) = t6.canonical_cards_with_slots(t6.events_for_cards(), true, None);
+            let ev = t6.enemy_evidence(&cards, &events, &slots).unwrap();
+            assert_eq!(ev.confirmed_count, None);
+            assert!(ev.sightings.is_none());
+        }
+
+        // Item 8: Reset Log clears visible feed/cards while preserving match-wide enemy_evidence
+        let mut t8 = MatchTracker::new(2);
+        t8.merge_detected_squad_slots(&[(0, "BlueHeron".into()), (1, "CedarWolf".into())]);
+        t8.my_team_id = Some(37);
+        t8.observe_hud(Some(3), None, 0);
+        t8.observe_hud(Some(3), None, 1_200);
+        for at in [1_500, 1_750, 2_000] {
+            t8.ingest_capture(&[], &[(0, 35, 37)], at);
+        }
+        let snap_fn = |t: &MatchTracker| {
+            t.snapshot(
+                "monitor", "live", "", false, None, 0, 0, "", "", HotkeyStatus::default(),
+                false, 0, 0, false, &[], 0, 0, &AppSettings::default(), 2_100,
+            )
+        };
+        let before = snap_fn(&t8);
+        let ev_before = before.enemy_evidence.as_ref().unwrap();
+        assert_eq!((ev_before.cap, ev_before.confirmed_count), (1, Some(1)));
+        assert!(ev_before.sightings.as_ref().unwrap()[0].in_feed);
+        t8.clear_feed();
+        let after = snap_fn(&t8);
+        assert!(after.feed_teams.as_ref().unwrap().is_empty());
+        let ev_after = after.enemy_evidence.as_ref().unwrap();
+        assert_eq!((ev_after.cap, ev_after.confirmed_count), (1, Some(1)));
+        let s_after = ev_after.sightings.as_ref().unwrap();
+        assert_eq!(s_after.len(), 1);
+        assert_eq!(s_after[0].team, 35);
+        assert!(!s_after[0].in_feed);
+
+        // Item 9: Video mode applies confirmed ALIVE +5 boundary rule using recording time and resets on seek
+        let mut tv = MatchTracker::new(2);
+        tv.use_absolute_ts = true;
+        tv.current_match_id = Some("123abc".into());
+        tv.observe_hud(Some(3), None, 0);
+        tv.observe_hud(Some(3), None, 1_200);
+        assert_eq!(tv.hud_alive, Some(3));
+        tv.observe_hud(Some(95), None, 2_400);
+        tv.observe_hud(Some(95), None, 3_600);
+        assert_eq!(tv.hud_alive, Some(3), "previous video round ALIVE must stay intact on jump");
+        assert_eq!(tv.observed_alive(), Some(95));
+        assert_eq!(tv.observe_match_id("123abd"), MatchIdTransition::None);
+        assert_eq!(
+            tv.observe_match_id("123abd"),
+            MatchIdTransition::NewMatch {
+                prev: "123abc".into(),
+                next: "123abd".into(),
+            }
+        );
+        // Recording-clock expiry after 180s without relying on wall clock
+        tv.set_capture_clock(3_600 + 180_000);
+        assert!(!tv.has_boundary_hint());
+        // Seek resets ALIVE and boundary state cleanly
+        tv.reset_for_seek();
+        assert_eq!(tv.hud_alive, None);
+        assert!(!tv.has_boundary_hint());
     }
 }
