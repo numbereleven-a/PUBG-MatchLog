@@ -576,7 +576,7 @@ fn run_bench_video(
     let mut logger = DebugLogger::new(&base_dir, enable_debug_log, enable_debug_log);
     let icons = IconBank::load(&assets_dir)?;
     let ocr = WinOcr::new()?;
-    if let Err(e) = ocr.set_ppocr(AppSettings::load(&base_dir).ppocr_enabled) {
+    if let Err(e) = ocr.set_ppocr(AppSettings::load(&base_dir)?.ppocr_enabled) {
         eprintln!("PP-OCR unavailable: {e}");
     }
     println!("Killfeed OCR: {}", if ocr.ppocr_active() { "PP-OCRv5 Mobile EN" } else { "Windows OCR" });
@@ -746,7 +746,21 @@ fn run_gui() -> Result<(), String> {
         .share_mode(0).open(base_dir.join("matchlog.lock"))
         .map_err(|e| format!("Cannot lock application directory: {e}"))?;
     let icons_root = assets_dir.join("icons");
-    let initial_settings = AppSettings::load(&base_dir);
+    let initial_settings = loop {
+        match AppSettings::load(&base_dir) {
+            Ok(settings) => break settings,
+            Err(error) => {
+                use windows::Win32::UI::WindowsAndMessaging::{IDRETRY, MB_RETRYCANCEL};
+                let choice = unsafe {
+                    MessageBoxW(HWND::default(), &HSTRING::from(error.as_str()),
+                        &HSTRING::from("PUBG-MatchLog"), MB_RETRYCANCEL | MB_ICONERROR)
+                };
+                if choice != IDRETRY {
+                    return Ok(());
+                }
+            }
+        }
+    };
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -1879,7 +1893,7 @@ fn restore_startup_session(
     // Unbound root session (events captured before Match ID was recognized).
     if session.match_id.is_none() {
         if session.events.is_empty() && session.unbound.is_none() {
-            clear_session_state(base_dir);
+            let _ = clear_session_state(base_dir);
             return (None, None);
         }
         if !session.events.is_empty() && is_session_fresh(&session, now_unix) {
@@ -1904,7 +1918,7 @@ fn restore_startup_session(
             logger,
         );
         if err.is_none() {
-            clear_session_state(base_dir);
+            let _ = clear_session_state(base_dir);
         }
         return (None, err);
     }
@@ -1928,7 +1942,7 @@ fn restore_startup_session(
             logger,
         );
         if err.is_none() {
-            clear_session_state(base_dir);
+            let _ = clear_session_state(base_dir);
         }
         return (None, err);
     }
@@ -1958,7 +1972,7 @@ fn restore_startup_session(
     }
     if session.events.is_empty() {
         if err.is_none() {
-            clear_session_state(base_dir);
+            let _ = clear_session_state(base_dir);
         }
         return (None, err);
     }
@@ -2007,29 +2021,42 @@ fn delete_archived_match_everywhere(
         return target.delete(archive_dir, None);
     }
     unsaved_archive_backups.load(base_dir)?;
-    target.delete(archive_dir, Some(&base_dir.join("pending_matches")))?;
-
-    let remaining: Vec<_> = unsaved_archive_backups.records.iter()
-        .filter(|rec| !target.matches(rec))
-        .cloned()
-        .collect();
-    if remaining.len() != unsaved_archive_backups.records.len() {
-        save_archive_backups(base_dir, &remaining)?;
-        unsaved_archive_backups.records = remaining;
-        unsaved_archive_backups.memory_only = false;
-    }
-
-    if pending_session.as_ref().is_some_and(|s| {
+    let pending_deleted = pending_session.as_ref().is_some_and(|s| {
         s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(target.match_id.as_str())
             && records_same_match(
                 &target.date, target.started_at_unix, &s.date, s.started_at_unix, &target.match_id,
             )
-    }) {
-        if live_tracker.events.is_empty() {
-            clear_session_state(base_dir);
-        } else {
-            save_session_state(base_dir, live_tracker)?;
+    });
+    let active_deleted = live_tracker_matches_deleted(live_tracker, target);
+    let remaining: Vec<_> = unsaved_archive_backups.records.iter()
+        .filter(|rec| !target.matches(rec)).cloned().collect();
+    let queue_changed = remaining.len() != unsaved_archive_backups.records.len();
+
+    // Validate the selection first. Keep the complete archive on disk until
+    // neither the retry queue nor crash recovery can recreate this match.
+    target.delete_with_cleanup(archive_dir, Some(&base_dir.join("pending_matches")), || {
+        if queue_changed {
+            save_archive_backups(base_dir, &remaining)?;
         }
+        if pending_deleted || active_deleted {
+            let survivor = if active_deleted { live_tracker.proposed_match.as_deref() }
+                else { Some(live_tracker) };
+            let pending = pending_session.as_ref().filter(|_| !pending_deleted);
+            if let Some(next) = survivor.filter(|s| !s.events.is_empty() || s.proposed_match.is_some()) {
+                save_recovery_state(base_dir, next, pending)?;
+            } else if let Some(pending) = pending {
+                crate::match_store::atomic_write_json(&base_dir.join("session_state.json"), pending)?;
+            } else {
+                clear_session_state(base_dir)?;
+            }
+        }
+        Ok(())
+    })?;
+    if queue_changed {
+        unsaved_archive_backups.records = remaining;
+        unsaved_archive_backups.memory_only = false;
+    }
+    if pending_deleted {
         *pending_session = None;
     }
     Ok(())
@@ -2062,7 +2089,6 @@ fn handle_match_watermark(
     base_dir: &Path,
     archive_dir: &Path,
     pending_session: &mut Option<crate::match_store::SessionState>,
-    manually_reset_match_id: &mut Option<String>,
     unsaved_archive_backups: &mut ArchiveBackups,
     is_live_mode: bool,
     logical_now_ms: u64,
@@ -2083,9 +2109,12 @@ fn handle_match_watermark(
     };
 
     let proposed_before = tracker.proposed_id().map(str::to_owned);
+    let was_provisional = tracker.capture_match().provisional;
     match tracker.observe_match_id(&wm.match_id) {
         MatchIdTransition::None => {
-            let changed = proposed_before.as_deref() != tracker.proposed_id();
+            let buffered = is_live_mode && tracker.buffer_pending_live_match(wm.player_nick);
+            let changed = buffered || was_provisional != tracker.capture_match().provisional
+                || proposed_before.as_deref() != tracker.proposed_id();
             if changed {
                 parser.clear_cache();
             }
@@ -2093,7 +2122,7 @@ fn handle_match_watermark(
         }
         MatchIdTransition::Bound(id) => {
             let mut toast = None;
-            if is_live_mode && manually_reset_match_id.as_deref() == Some(id.as_str()) {
+            if is_live_mode && tracker.reset_from.take().as_deref() == Some(id.as_str()) {
                 let started = tracker.started_at_unix.unwrap_or_else(now_unix_secs);
                 let date = unix_to_local_ymd(started);
                 let post_reset_key = unique_post_reset_archive_key(
@@ -2275,7 +2304,7 @@ fn handle_match_watermark(
                             parser.clear_cache();
                             return (true, None);
                         }
-                        return (player_changed, None);
+                        return (player_changed || was_provisional, None);
                     }
                     match active.proposed_match {
                         Some(ref mut later) => active = later,
@@ -2300,7 +2329,7 @@ fn handle_match_watermark(
                 }
                 let (switched, toast) = apply_switch_to_new_match(
                     tracker, parser, settings, base_dir, archive_dir, pending_session,
-                    manually_reset_match_id, unsaved_archive_backups, is_live_mode,
+                    unsaved_archive_backups, is_live_mode,
                     logical_now_ms, &prev_id, &proposed_id, None, logger,
                 );
                 if !switched {
@@ -2316,7 +2345,6 @@ fn handle_match_watermark(
                 base_dir,
                 archive_dir,
                 pending_session,
-                manually_reset_match_id,
                 unsaved_archive_backups,
                 is_live_mode,
                 logical_now_ms,
@@ -2338,7 +2366,6 @@ fn apply_switch_to_new_match(
     base_dir: &Path,
     archive_dir: &Path,
     pending_session: &mut Option<crate::match_store::SessionState>,
-    manually_reset_match_id: &mut Option<String>,
     unsaved_archive_backups: &mut ArchiveBackups,
     is_live_mode: bool,
     logical_now_ms: u64,
@@ -2375,7 +2402,6 @@ fn apply_switch_to_new_match(
                 }
             }
         }
-        *manually_reset_match_id = None;
     } else if settings.archive_matches_enabled && !tracker.events.is_empty() {
         if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
             // Keep the old review available to retry. New frames belong to the candidate.
@@ -2390,6 +2416,7 @@ fn apply_switch_to_new_match(
     parser.clear_cache();
     if let Some(candidate) = tracker.proposed_match.take() {
         *tracker = *candidate;
+        tracker.provisional = false;
     } else {
         *tracker = tracker.new_match(next.to_string(), nick);
     }
@@ -2422,7 +2449,6 @@ fn process_live_capture_step(
     base_dir: &Path,
     archive_dir: &Path,
     pending_session: &mut Option<crate::match_store::SessionState>,
-    manually_reset_match_id: &mut Option<String>,
     unsaved_archive_backups: &mut ArchiveBackups,
     last_live_hud_scan: &mut Option<Instant>,
     last_alive_scan: &mut Option<Instant>,
@@ -2463,7 +2489,6 @@ fn process_live_capture_step(
                         base_dir,
                         archive_dir,
                         pending_session,
-                        manually_reset_match_id,
                         unsaved_archive_backups,
                         true,
                         now_ms,
@@ -2477,10 +2502,16 @@ fn process_live_capture_step(
                         toast = wm_toast;
                     }
                 } else {
+                    let buffered = tracker.capture_match().provisional;
                     tracker.observe_match_id("");
+                    if buffered && !tracker.capture_match().provisional {
+                        parser.clear_cache();
+                        changed = true;
+                    }
                 }
             }
-            let tracker = tracker.capture_match_mut();
+            let root = tracker;
+            let tracker = root.capture_match_mut();
             if let Some(hud) = batch.squad_hud {
                 *last_live_hud_scan = Some(Instant::now());
                 let slots = parse_bottom_left_squad_hud(&hud, ocr);
@@ -2527,6 +2558,12 @@ fn process_live_capture_step(
                 if tracker.in_lobby() {
                     return (changed, toast);
                 }
+                // ALIVE may confirm a jump just after the first ID scan.
+                if root.buffer_pending_live_match(None) {
+                    parser.clear_cache();
+                    changed = true;
+                }
+                let tracker = root.capture_match_mut();
                 let pt0 = Instant::now();
                 let rows = parser.parse_frame(&frame, icons, ocr, Some(logger), now_ms);
                 if check_ppocr_runtime_error(ocr, parser, logger) {
@@ -2710,6 +2747,7 @@ fn worker_loop(
                 events: Vec::new(),
                 teams: Vec::new(),
                 feed_event_ids: None,
+                personal_event_ids: Vec::new(),
                 feed_teams: None,
             };
             run_fatal_error_loop(snap, logger.logs_dir(), &archive_dir, cmd_rx, proxy);
@@ -2764,6 +2802,7 @@ fn worker_loop(
                 events: Vec::new(),
                 teams: Vec::new(),
                 feed_event_ids: None,
+                personal_event_ids: Vec::new(),
                 feed_teams: None,
             };
             run_fatal_error_loop(snap, logger.logs_dir(), &archive_dir, cmd_rx, proxy);
@@ -2799,7 +2838,6 @@ fn worker_loop(
         now_unix_secs(),
     );
     let mut preserve_stale_session_file = startup_toast.is_some();
-    let mut manually_reset_match_id: Option<String> = None;
     flush_archive_backups(&base_dir, &archive_dir, &mut unsaved_archive_backups, &mut logger);
     if preserve_stale_session_file
         && !unsaved_archive_backups.memory_only
@@ -2809,7 +2847,7 @@ fn worker_loop(
             && tracker.events.is_empty()
             && tracker.proposed_match.is_none()
         {
-            clear_session_state(&base_dir);
+            let _ = clear_session_state(&base_dir);
         }
         preserve_stale_session_file = false;
     }
@@ -2967,7 +3005,8 @@ fn worker_loop(
         // while skipping slow/UI-only commands (PlayVideo, LoadAnalytics, CaptureRoiPreview, Open*Dir).
         let shutting_down = filter_queued_commands_for_shutdown(&mut queued_cmds);
         for cmd in queued_cmds.drain(..) {
-            let cmd = match (cmd, tracker.proposed_id()) {
+            // An explicit New Match accepts even a buffered first reading.
+            let cmd = match (cmd, tracker.proposed_match.as_ref().and_then(|p| p.current_match_id.as_deref())) {
                 (WorkerCmd::Reset, Some(id)) => WorkerCmd::AcceptDetectedNewMatch(id.to_owned()),
                 (cmd, _) => cmd,
             };
@@ -3123,13 +3162,17 @@ fn worker_loop(
                                 }
                             }
                         }
-                        manually_reset_match_id = tracker
+                        let reset_from = tracker
                             .current_match_id
                             .clone()
                             .or_else(|| pending_session.as_ref().and_then(|s| s.match_id.clone()));
+                        if let Err(e) = clear_session_state(&base_dir) {
+                            let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error("archive_error", e)));
+                            continue;
+                        }
                         pending_session = None;
-                        clear_session_state(&base_dir);
                         tracker.reset();
+                        tracker.reset_from = reset_from;
                         parser.clear_cache();
                         session_dirty = false;
                         archive_dirty = false;
@@ -3429,8 +3472,8 @@ fn worker_loop(
                         }
                         Ok(()) if live_tracker_matches_deleted(live, &target) => {
                             if let Some(next) = live.proposed_match.take() {
-                                manually_reset_match_id = None;
                                 *live = *next;
+                                live.provisional = false;
                                 if settings.archive_matches_enabled {
                                     if let Some(next_id) = live.current_match_id.clone() {
                                         restore_live_archive(
@@ -3457,10 +3500,9 @@ fn worker_loop(
                                     live.current_match_id
                                 ));
                             } else {
-                                if let Some(id) = live.current_match_id.clone() {
-                                    manually_reset_match_id = Some(id);
-                                }
+                                let reset_from = live.current_match_id.take();
                                 live.reset();
+                                live.reset_from = reset_from;
                                 if mode != "video" {
                                     parser.clear_cache();
                                     last_live_hud_scan = None;
@@ -3469,13 +3511,6 @@ fn worker_loop(
                                 }
                                 session_dirty = false;
                                 archive_dirty = false;
-                                if !unsaved_archive_backups.memory_only {
-                                    if let Some(pending) = pending_session.as_ref() {
-                                        let _ = save_recovery_state(&base_dir, live, Some(pending));
-                                    } else {
-                                        clear_session_state(&base_dir);
-                                    }
-                                }
                                 logger.line(&format!("MATCH_DELETED_ACTIVE_CLEARED id={match_id}"));
                             }
                         }
@@ -3573,7 +3608,7 @@ fn worker_loop(
                     force_push = true;
                 }
                 WorkerCmd::AcceptDetectedNewMatch(id) => {
-                    if tracker.proposed_id() == Some(id.as_str()) {
+                    if tracker.proposed_match.as_ref().is_some_and(|p| p.current_match_id.as_ref() == Some(&id)) {
                         let prev_id = tracker
                             .current_match_id
                             .clone()
@@ -3587,7 +3622,6 @@ fn worker_loop(
                             &base_dir,
                             &archive_dir,
                             &mut pending_session,
-                            &mut manually_reset_match_id,
                             &mut unsaved_archive_backups,
                             is_live,
                             ts,
@@ -3975,7 +4009,6 @@ fn worker_loop(
                                                     &base_dir,
                                                     &archive_dir,
                                                     &mut pending_session,
-                                                    &mut manually_reset_match_id,
                                                     &mut unsaved_archive_backups,
                                                     false,
                                                     ts_ms,
@@ -4192,7 +4225,6 @@ fn worker_loop(
                         &base_dir,
                         &archive_dir,
                         &mut pending_session,
-                        &mut manually_reset_match_id,
                         &mut unsaved_archive_backups,
                         &mut last_live_hud_scan,
                         &mut last_alive_scan,
@@ -4261,7 +4293,7 @@ fn worker_loop(
                     && live_ref.events.is_empty()
                     && live_ref.proposed_match.is_none()
                 {
-                    clear_session_state(&base_dir);
+                    let _ = clear_session_state(&base_dir);
                 }
                 preserve_stale_session_file = false;
             }
@@ -4457,7 +4489,6 @@ mod tests {
         let mut tracker = MatchTracker::new(2);
         let mut parser = FrameParser::new();
         let mut pending_session = None;
-        let mut manually_reset_match_id = None;
         let mut unsaved_backup = ArchiveBackups::default();
         let mut logger = DebugLogger::new(&root, false, false);
 
@@ -4469,7 +4500,6 @@ mod tests {
             &root,
             &archive_dir,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             1_000,
@@ -4483,7 +4513,6 @@ mod tests {
             &root,
             &archive_dir,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             2_000,
@@ -4496,8 +4525,19 @@ mod tests {
         let orig_path = save_match_record(&archive_dir, &mut tracker, 3_250).unwrap();
 
         // Simulate user manual reset while c5f84c is still on screen
-        manually_reset_match_id = tracker.current_match_id.clone();
+        let reset_from = tracker.current_match_id.clone();
         tracker.reset();
+        tracker.reset_from = reset_from;
+
+        // Restart with a new event before the watermark is readable again.
+        let r2 = make_row(1, "LocalHero", 9, "SecondVictim");
+        tracker.ingest_frame(std::slice::from_ref(&r2), 4_000);
+        tracker.ingest_frame(&[r2], 4_250);
+        save_session_state(&root, &tracker).unwrap();
+        tracker = MatchTracker::new(2);
+        (pending_session, _) = restore_startup_session(
+            &root, &archive_dir, &settings, &mut tracker, &mut unsaved_backup, &mut logger, now_unix_secs(),
+        );
 
         // c5f84c re-binds after 2 reads -> must get a distinct archive_key
         handle_match_watermark(
@@ -4507,7 +4547,6 @@ mod tests {
             &root,
             &archive_dir,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             5_000,
@@ -4521,7 +4560,6 @@ mod tests {
             &root,
             &archive_dir,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             6_000,
@@ -4534,9 +4572,6 @@ mod tests {
             .as_deref()
             .is_some_and(|k| k.starts_with("c5f84c_r")));
 
-        let r2 = make_row(1, "LocalHero", 9, "SecondVictim");
-        tracker.ingest_frame(std::slice::from_ref(&r2), 7_000);
-        tracker.ingest_frame(&[r2], 7_250);
         let post_path = save_match_record(&archive_dir, &mut tracker, 7_250).unwrap();
 
         assert_ne!(orig_path, post_path);
@@ -4584,7 +4619,6 @@ mod tests {
 
         let mut parser = FrameParser::new();
         let mut pending_session = None;
-        let mut manually_reset_match_id = None;
         let mut unsaved_backup = ArchiveBackups::default();
         let mut logger = DebugLogger::new(&root, false, false);
 
@@ -4596,7 +4630,6 @@ mod tests {
             &root,
             &blocked_archive,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             5_000,
@@ -4610,7 +4643,6 @@ mod tests {
             &root,
             &blocked_archive,
             &mut pending_session,
-            &mut manually_reset_match_id,
             &mut unsaved_backup,
             true,
             6_000,
@@ -4630,7 +4662,7 @@ mod tests {
         for ts in [8_000, 9_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &blocked_archive,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("ccc333"), &mut logger,
             );
         }
@@ -4654,7 +4686,7 @@ mod tests {
         for ts in [10_000, 11_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &blocked_archive,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("aaa111"), &mut logger,
             );
         }
@@ -4666,7 +4698,7 @@ mod tests {
         for ts in [13_000, 14_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &blocked_archive,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("ccc333"), &mut logger,
             );
         }
@@ -4744,7 +4776,7 @@ mod tests {
         for ts in [3_000, 4_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive, &mut None,
-                &mut None, &mut restarted, true, ts, wm("ccc333"), &mut logger,
+                &mut restarted, true, ts, wm("ccc333"), &mut logger,
             );
         }
         assert_eq!(tracker.current_match_id.as_deref(), Some("ccc333"));
@@ -4885,7 +4917,6 @@ mod tests {
         let mut tracker = MatchTracker::new(2);
         let mut parser = FrameParser::new();
         let mut pending_session = None;
-        let mut manually_reset_match_id = None;
         let mut unsaved_backup = ArchiveBackups::default();
         let mut logger = DebugLogger::new(&root, false, false);
 
@@ -4893,7 +4924,7 @@ mod tests {
         for ts in [1_000, 2_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("c5f84c"), &mut logger,
             );
         }
@@ -4908,7 +4939,7 @@ mod tests {
         for ts in [5_000, 6_000, 7_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("c5f84e"), &mut logger,
             );
         }
@@ -4919,7 +4950,7 @@ mod tests {
         for ts in [9_000, 10_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("quvz7x"), &mut logger,
             );
         }
@@ -4944,7 +4975,7 @@ mod tests {
         // 4. Accepting the prompt archives previous match and switches cleanly to the new Match ID
         apply_switch_to_new_match(
             &mut tracker, &mut parser, &settings, &root, &archive_dir,
-            &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+            &mut pending_session, &mut unsaved_backup,
             true, 11_000, "c5f84c", "quvz7x", Some("LocalHero".into()), &mut logger,
         );
         assert_eq!(tracker.current_match_id.as_deref(), Some("quvz7x"));
@@ -4962,10 +4993,18 @@ mod tests {
         for ts in [15_000, 16_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("quvz7y"), &mut logger,
             );
+            if ts == 15_000 {
+                assert_eq!(tracker.proposed_id(), None);
+                let first = make_row(22, "OrangeLeaf", 9, "LocalHero");
+                tracker.ingest_frame(std::slice::from_ref(&first), ts + 250);
+                tracker.ingest_frame(&[first], ts + 500);
+            }
         }
+        assert_eq!(tracker.events.len(), 1);
+        assert_eq!(tracker.capture_match().events.len(), 1);
         assert_eq!(tracker.proposed_id(), Some("quvz7y"));
         assert_eq!(tracker.hud_alive, Some(12));
         assert_eq!(tracker.proposed_match.as_ref().unwrap().hud_alive, Some(94));
@@ -5092,7 +5131,6 @@ mod tests {
         let mut tracker = MatchTracker::new(2);
         let mut parser = FrameParser::new();
         let mut pending_session = None;
-        let mut manually_reset_match_id = None;
         let mut unsaved_backup = ArchiveBackups::default();
         let mut logger = DebugLogger::new(&root, false, false);
         let wm = |id: &str| MatchWatermark {
@@ -5105,7 +5143,7 @@ mod tests {
         for ts in [1_000, 2_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("aaa111"), &mut logger,
             );
         }
@@ -5117,7 +5155,7 @@ mod tests {
         for ts in [5_000, 6_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("bbb222"), &mut logger,
             );
         }
@@ -5128,7 +5166,7 @@ mod tests {
         for ts in [7_000, 8_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("bbb223"), &mut logger,
             );
         }
@@ -5136,7 +5174,7 @@ mod tests {
         for ts in [10_000, 11_000] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm("ccc333"), &mut logger,
             );
         }
@@ -5147,7 +5185,7 @@ mod tests {
         for (ts, id) in [(11050, "bbb222"), (11100, "bbb222"), (11150, "ccc333"), (11200, "ccc333")] {
             handle_match_watermark(
                 &mut tracker, &mut parser, &settings, &root, &archive_dir,
-                &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+                &mut pending_session, &mut unsaved_backup,
                 true, ts, wm(id), &mut logger,
             );
             if ts == 11100 {
@@ -5169,7 +5207,7 @@ mod tests {
         let settings = AppSettings { archive_matches_enabled: true, ..settings };
         apply_switch_to_new_match(
             &mut tracker, &mut parser, &settings, &root, &archive_dir,
-            &mut pending_session, &mut manually_reset_match_id, &mut unsaved_backup,
+            &mut pending_session, &mut unsaved_backup,
             true, 12_000, "aaa111", "bbb222", None, &mut logger,
         );
         assert_eq!(tracker.current_match_id.as_deref(), Some("bbb222"));
@@ -5202,7 +5240,7 @@ mod tests {
         live_t.current_match_id = Some("aaa111".into());
         live_t.started_at_unix = Some(1_700_000_000);
         let mut pending_session = Some(crate::match_store::SessionState::from_tracker(&live_t));
-        let mut manually_reset_match_id = Some("aaa111".to_string());
+        live_t.reset_from = Some("aaa111".to_string());
 
         // Now open a VOD and bind VOD match ID "vod999" (is_live_mode = false)
         let mut vod_t = MatchTracker::new(2);
@@ -5227,7 +5265,6 @@ mod tests {
                 &root,
                 &archive_dir,
                 &mut pending_session,
-                &mut manually_reset_match_id,
                 &mut unsaved_backup,
                 false,
                 ts,
@@ -5241,7 +5278,7 @@ mod tests {
             "VOD playback must preserve live pending_session"
         );
         assert_eq!(
-            manually_reset_match_id.as_deref(),
+            live_t.reset_from.as_deref(),
             Some("aaa111"),
             "VOD playback must preserve live manually_reset_match_id"
         );
@@ -5280,7 +5317,7 @@ mod tests {
             for ts in [5_000, 10_000] {
                 tracker.set_capture_clock(ts);
                 handle_match_watermark(
-                    &mut tracker, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                    &mut tracker, &mut parser, &settings, &root, &archive, &mut None,
                     &mut ArchiveBackups::default(), false, ts, wm("xyz987"), &mut logger,
                 );
             }
@@ -5294,7 +5331,7 @@ mod tests {
                 fs::remove_file(&archive).unwrap();
             }
             let (switched, toast) = apply_switch_to_new_match(
-                &mut tracker, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                &mut tracker, &mut parser, &settings, &root, &archive, &mut None,
                 &mut ArchiveBackups::default(), false, 20_000, "abc123", "xyz987", None, &mut logger,
             );
             assert!(switched && toast.is_none());
@@ -5338,7 +5375,7 @@ mod tests {
         }
         for at in [now * 1000 + 1000, now * 1000 + 2000] {
             handle_match_watermark(
-                &mut live, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                &mut live, &mut parser, &settings, &root, &archive, &mut None,
                 &mut backups, true, at, wm("abc123"), &mut logger,
             );
         }
@@ -5462,7 +5499,6 @@ mod tests {
         let mut parser = FrameParser::new();
         let settings = AppSettings::default();
         let mut logger = DebugLogger::new(&root, false, false);
-        let mut manual_guard = None;
         let mut empty_bk = ArchiveBackups::default();
         empty_bk.loaded = true;
         save_existing_match_record(&archive_dir, &frag_backups.records[0]).unwrap();
@@ -5479,7 +5515,6 @@ mod tests {
                 &root,
                 &archive_dir,
                 &mut pend_sess,
-                &mut manual_guard,
                 &mut empty_bk,
                 true,
                 ts,
@@ -5521,7 +5556,6 @@ mod tests {
                 &root,
                 &archive_dir,
                 &mut pend_leg,
-                &mut manual_guard,
                 &mut empty_bk,
                 true,
                 ts,
@@ -5615,7 +5649,6 @@ mod tests {
 
         fresh_t.events.push(make_ev(1, 2_000, "NewGameVictim"));
         fresh_t.started_at_unix = Some(now);
-        let mut manual_guard = None;
         let wm_new = crate::parser::MatchWatermark {
             player_nick: None,
             game_version: "39.1".into(),
@@ -5629,7 +5662,6 @@ mod tests {
                 &root,
                 &archive_dir,
                 &mut pend,
-                &mut manual_guard,
                 &mut backups,
                 true,
                 ts,
@@ -5986,10 +6018,19 @@ mod tests {
             "deleting video must NOT reset live monitor tracker"
         );
         let deleted_live = load_match_detail(&del_arch, &date_str, &live_key).unwrap().target();
+        save_session_state(&root, &live).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(3)
+            .open(root.join("session_state.json")).unwrap();
+        assert!(delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_live,
+        ).is_err());
+        assert!(live_path.is_file());
+        drop(lock);
         delete_archived_match_everywhere(
             &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_live,
         )
         .unwrap();
+        assert!(!root.join("session_state.json").exists());
         assert!(
             live_tracker_matches_deleted(&live, &deleted_live),
             "deleting live match's `_d` file MUST match live tracker"

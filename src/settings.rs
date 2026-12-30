@@ -169,45 +169,33 @@ impl AppSettings {
         }
     }
 
-    pub fn load(base_dir: &Path) -> Self {
+    pub fn load(base_dir: &Path) -> Result<Self, String> {
         let path = base_dir.join("settings.json");
-        let mut raw = None;
-        let mut last_err = None;
-        for attempt in 0..5 {
+        let mut retries = 4;
+        let raw = loop {
             match fs::read_to_string(&path) {
-                Ok(s) => {
-                    raw = Some(s);
-                    break;
+                Ok(s) => break s,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+                Err(_) if retries > 0 => {
+                    retries -= 1;
+                    thread::sleep(Duration::from_millis(25));
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Self::default(),
-                Err(e) => {
-                    last_err = Some(e);
-                    if attempt < 4 {
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                }
+                Err(e) => return Err(format!("Cannot read settings.json: {e}")),
             }
-        }
-        let Some(raw) = raw else {
-            if last_err.is_some()
-                && fs::metadata(&path).map(|m| m.len() > 0).unwrap_or(false)
-            {
-                let _ = fs::copy(&path, base_dir.join("settings.json.corrupt"));
-            }
-            return Self::default();
         };
         let clean = raw.trim_start_matches('\u{FEFF}');
         let mut s: Self = match serde_json::from_str(clean) {
             Ok(parsed) => parsed,
             Err(_) => {
                 if !clean.trim().is_empty() {
-                    let _ = fs::copy(&path, base_dir.join("settings.json.corrupt"));
+                    fs::copy(&path, base_dir.join("settings.json.corrupt"))
+                        .map_err(|e| format!("Cannot back up invalid settings.json: {e}"))?;
                 }
                 Self::default()
             }
         };
         s.sanitize();
-        s
+        Ok(s)
     }
 
     pub fn save(&self, base_dir: &Path) -> Result<(), String> {

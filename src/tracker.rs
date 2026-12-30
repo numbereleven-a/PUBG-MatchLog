@@ -315,6 +315,16 @@ impl MatchEvent {
         (attacker, victim)
     }
 
+    pub(crate) fn personal_sides(
+        &self, nick: &str, team: Option<u8>, roster: &[String],
+    ) -> (bool, bool) {
+        let (a, v) = self.matching_sides(nick, team);
+        let teammate = |name: &str| exact_roster_match(roster, name)
+            .is_some_and(|other| !same_spelling(other, nick));
+        (a && !self.attacker_name.as_deref().is_some_and(teammate),
+         v && !teammate(&self.victim_name))
+    }
+
     pub(crate) fn squad_sides(&self, roster: &[String], team: Option<u8>, size: usize) -> (bool, bool) {
         let roster = &roster[..size.min(roster.len())];
         let (attacker, victim) = self.roster_sides(roster, team);
@@ -380,6 +390,7 @@ pub struct VideoUiState {
 pub struct UiSnapshot {
     pub team_colors: BTreeMap<u8, [u8; 3]>,
     pub feed_event_ids: Option<Vec<u64>>,
+    pub personal_event_ids: Vec<u64>,
     pub feed_teams: Option<Vec<TeamCard>>,
     pub version: String,
     pub mode: String,
@@ -679,6 +690,8 @@ pub struct MatchTracker {
     pub current_match_id: Option<String>,
     /// Distinct archive key used when a match was manually reset while the same on-screen Match ID remained visible.
     pub archive_key: Option<String>,
+    pub reset_from: Option<String>,
+    pub provisional: bool,
     /// Preserves the original pre-bind start timestamp if restore replaced `started_at_unix`, so temp `manual_*` files still migrate.
     pub pre_bind_started_unix: Option<u64>,
     pub match_status: String,
@@ -729,6 +742,8 @@ impl MatchTracker {
             team_colors: BTreeMap::new(),
             current_match_id: None,
             archive_key: None,
+            reset_from: None,
+            provisional: false,
             pre_bind_started_unix: None,
             match_status: "none".to_string(),
             pending_match_id: None,
@@ -774,7 +789,8 @@ impl MatchTracker {
     }
 
     pub fn proposed_id(&self) -> Option<&str> {
-        self.proposed_match.as_ref()?.current_match_id.as_deref()
+        let next = self.proposed_match.as_ref()?;
+        if next.provisional { None } else { next.current_match_id.as_deref() }
     }
 
     // The UI stays on the last accepted match. Capture follows the newest
@@ -892,6 +908,8 @@ impl MatchTracker {
     }
 
     pub fn reset(&mut self) {
+        self.reset_from = None;
+        self.provisional = false;
         self.boundary_hint = None;
         self.boundary_alive = None;
         self.reset_hud_evidence();
@@ -952,6 +970,8 @@ impl MatchTracker {
     }
 
     fn restore_from_session_with_remaps(&mut self, s: &SessionState) -> BTreeMap<u64, u64> {
+        self.reset_from = s.reset_from.clone();
+        self.provisional = false;
         self.team_colors.extend(&s.team_colors);
         let remaps = self.restore_and_merge(
             s.match_id.clone(),
@@ -974,6 +994,7 @@ impl MatchTracker {
             candidate.use_absolute_ts = self.use_absolute_ts;
             candidate.set_manual_nicknames(&self.manual_nicknames);
             candidate.restore_from_session(proposed);
+            candidate.provisional = proposed.provisional;
             self.proposed_match = Some(Box::new(candidate));
         }
         remaps
@@ -1087,27 +1108,7 @@ impl MatchTracker {
             (a, b) => a.or(b),
         };
 
-        let mut merged_slots: [Option<String>; 4] = [None, None, None, None];
-        for (idx, opt) in live_squad.into_iter().enumerate().take(4) {
-            let Some(raw) = opt else {
-                continue;
-            };
-            let clean = raw.trim();
-            if clean.len() < 3 {
-                continue;
-            }
-            if let Some(existing) = merged_slots
-                .iter_mut()
-                .flatten()
-                .find(|e| names_similar(e, clean))
-            {
-                if is_better_nick(existing, clean) {
-                    *existing = clean.to_string();
-                }
-            } else {
-                merged_slots[idx] = Some(clean.to_string());
-            }
-        }
+        let mut merged_slots = live_squad;
         if let Some(slots) = restored_slots {
             for (idx, opt) in slots.iter().enumerate().take(4) {
                 let Some(raw) = opt.as_deref() else {
@@ -1117,10 +1118,12 @@ impl MatchTracker {
                 if clean.len() < 3 {
                     continue;
                 }
+                let separate = slots.iter().enumerate().any(|(i, n)| i != idx
+                    && n.as_deref().is_some_and(|s| names_similar(s, clean) && !same_spelling(s, clean)));
                 if let Some(existing) = merged_slots
                     .iter_mut()
                     .flatten()
-                    .find(|e| names_similar(e, clean))
+                    .find(|e| same_spelling(e, clean) || (!separate && names_similar(e, clean)))
                 {
                     if is_better_nick(existing, clean) {
                         *existing = clean.to_string();
@@ -1396,11 +1399,45 @@ impl MatchTracker {
             }
         };
         if let Some(best) = winning_nick {
+            let previous = self.primary_my_nick();
             self.detected_my_nick = Some(best);
-            self.recompute_own_team();
+            self.recompute_after_identity_change(previous);
             true
         } else {
             false
+        }
+    }
+
+    // Route live rows away from the completed game while the watermark is
+    // being verified. A single reading must not open the switch prompt.
+    pub fn buffer_pending_live_match(&mut self, nick: Option<String>) -> bool {
+        let Some((id, _)) = &self.pending_match_id else { return false };
+        if self.dismissed_new_match_id.as_ref() == Some(id)
+            || self.current_match_id.as_ref() == Some(id)
+        {
+            return false;
+        }
+        let active = self.capture_match();
+        if active.provisional || active.current_match_id.is_none()
+            || active.current_match_id.as_ref() == Some(id) || !active.has_boundary_hint()
+        {
+            return false;
+        }
+        let id = id.clone();
+        let active = self.capture_match_mut();
+        let mut next = active.new_match(id, nick);
+        next.provisional = true;
+        active.proposed_match = Some(Box::new(next));
+        true
+    }
+
+    fn provisional_parent(&mut self) -> Option<&mut Self> {
+        let mut current = self;
+        loop {
+            if current.proposed_match.as_ref()?.provisional {
+                return Some(current);
+            }
+            current = current.proposed_match.as_deref_mut()?;
         }
     }
 
@@ -1415,11 +1452,30 @@ impl MatchTracker {
             if self.pending_match_id_misses >= 3 {
                 self.pending_match_id = None;
                 self.pending_match_id_misses = 0;
+                if let Some(parent) = self.provisional_parent() {
+                    parent.keep_current_match();
+                }
             }
             return MatchIdTransition::None;
         }
         self.pending_match_id_misses = 0;
-        if self.current_match_id.as_deref() == Some(id.as_str()) {
+        let repeated = self.pending_match_id.as_ref().is_some_and(|(prev, _)| prev == &id);
+        let previous_id = self.current_match_id.as_ref() == Some(&id);
+        if let Some(parent) = self.provisional_parent() {
+            if parent.current_match_id.as_ref() == Some(&id) {
+                parent.keep_current_match();
+                self.pending_match_id = None;
+            } else if previous_id {
+                // A stale root ID cannot replace a later buffered round.
+                self.pending_match_id = None;
+                return MatchIdTransition::None;
+            } else if let Some(next) = parent.proposed_match.as_mut() {
+                // Correcting the first read must not create another game.
+                next.current_match_id = Some(id.clone());
+                next.provisional = !repeated;
+            }
+        }
+        if previous_id {
             // A stale watermark must not merge two pending rounds. Retract a
             // single candidate only after two readings of its parent ID.
             if let Some(candidate) = &self.proposed_match {
@@ -1479,12 +1535,7 @@ impl MatchTracker {
     /// or the user's manually configured nickname. Never guesses from arbitrary squad HUD slots (could be a teammate!).
     pub fn primary_my_nick(&self) -> Option<String> {
         if let Some(me) = &self.detected_my_nick {
-            if let Some(better) = self
-                .detected_squad_slots
-                .iter()
-                .flatten()
-                .find(|s| names_similar(s, me) && is_better_nick(me, s))
-            {
+            if let Some(better) = self.personal_hud_slot(me).filter(|s| is_better_nick(me, s)) {
                 return Some(better.clone());
             }
             return Some(self.with_confirmed_clan(me).to_owned());
@@ -1795,7 +1846,17 @@ impl MatchTracker {
         if let Some(candidate) = &mut self.proposed_match {
             candidate.set_manual_nicknames(names);
         }
+        let previous = self.primary_my_nick();
         self.manual_nicknames = names.to_vec();
+        self.recompute_after_identity_change(previous);
+    }
+
+    fn recompute_after_identity_change(&mut self, previous: Option<String>) {
+        if let Some(old) = previous {
+            if !self.own_roster().iter().any(|name| names_similar(&old, name)) {
+                self.my_team_id = None;
+            }
+        }
         self.recompute_own_team();
     }
 
@@ -1839,12 +1900,27 @@ impl MatchTracker {
             if clean.len() < 3 {
                 continue;
             }
+            // Keep similar spellings in separate slots after a repeated simultaneous read.
+            let distinct_pair = slots.iter().any(|(i, other)| {
+                i != slot_idx && *i < 4 && is_good_squad_name(other) && is_good_squad_name(clean)
+                    && names_similar(other, clean) && !same_spelling(other, clean)
+                    && self.detected_squad_slots[*i].as_deref().is_some_and(|s| same_spelling(s, other))
+            });
+            if distinct_pair && self.detected_squad_slots[*slot_idx].is_none()
+                && !previous[*slot_idx].as_deref().is_some_and(|s| same_spelling(s, clean))
+            {
+                self.pending_squad_slots[*slot_idx] = Some(clean.to_owned());
+                continue;
+            }
+            let own_slot = self.detected_squad_slots[*slot_idx].as_deref().is_some_and(|n| same_spelling(n, clean));
             if let Some(other_idx) = self
                 .detected_squad_slots
                 .iter()
                 .enumerate()
                 .find_map(|(i, s)| {
-                    (i != *slot_idx && s.as_deref().is_some_and(|e| names_similar(e, clean)))
+                    (i != *slot_idx && s.as_deref().is_some_and(|e| {
+                        same_spelling(e, clean) || (!distinct_pair && !own_slot && names_similar(e, clean))
+                    }))
                         .then_some(i)
                 })
             {
@@ -1914,22 +1990,29 @@ impl MatchTracker {
         changed
     }
 
+    fn personal_hud_slot(&self, me: &str) -> Option<&String> {
+        self.detected_squad_slots.iter().flatten()
+            .filter(|s| names_similar(s, me))
+            .max_by_key(|s| (same_spelling(s, me), is_better_nick(me, s)))
+    }
+
     pub fn own_roster(&self) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        // Personal live watermark identity, live HUD slots, then manual names only for vacant seats.
-        if let Some(me) = &self.detected_my_nick {
-            let best_me = self
-                .detected_squad_slots
-                .iter()
-                .flatten()
-                .find(|s| names_similar(s, me) && is_better_nick(me, s))
-                .cloned()
-                .unwrap_or_else(|| self.with_confirmed_clan(me).to_owned());
-            if normalize_nick_core(&best_me).len() >= 3 {
-                out.push(best_me);
+        let mut out = Vec::new();
+        let personal_slot = self.detected_my_nick.as_deref().and_then(|me| self.personal_hud_slot(me));
+        if self.detected_my_nick.is_some() {
+            out.extend(self.primary_my_nick());
+        }
+        for n in self.detected_squad_slots.iter().flatten() {
+            if out.len() == self.team_size {
+                break;
+            }
+            if personal_slot != Some(n) && normalize_nick_core(n).len() >= 3
+                && exact_roster_match(&out, n).is_none()
+            {
+                out.push(self.with_confirmed_clan(n).to_owned());
             }
         }
-        for n in self.detected_squad_slots.iter().flatten().chain(&self.manual_nicknames) {
+        for n in &self.manual_nicknames {
             if out.len() == self.team_size {
                 break;
             }
@@ -1944,7 +2027,7 @@ impl MatchTracker {
         let outlier = implausible_badge(badge, self.team_size);
         // An impossible badge cannot identify a rival. Keep exact short names
         // attached to the squad both before and after its real number is known.
-        if outlier {
+        if outlier || self.my_team_id == Some(badge) {
             if let Some(exact) = exact_roster_match(roster, name) {
                 return Some(exact);
             }
@@ -4627,7 +4710,14 @@ impl MatchTracker {
         };
         let (teams, events, slot_map) =
             self.canonical_cards_with_slots(observations, true, Some(now_ms));
+        let my_nick = self.primary_my_nick();
+        let own_roster = self.own_roster();
+        let personal_event_ids = events.iter().filter(|e| my_nick.as_ref().is_some_and(|me| {
+            let (a, v) = e.personal_sides(me, self.my_team_id, &own_roster);
+            a || v
+        })).map(|e| e.id).collect();
         UiSnapshot {
+            personal_event_ids,
             team_colors: self.team_colors.clone(),
             feed_event_ids,
             feed_teams,
@@ -4637,7 +4727,7 @@ impl MatchTracker {
             status_label: status_label.to_string(),
             team_size: self.team_size,
             my_team_id: self.my_team_id,
-            my_nick: self.primary_my_nick(),
+            my_nick,
             match_id: self.current_match_id.clone(),
             detected_new_match_id: self.proposed_id().map(str::to_owned),
             match_status: if self.capture_match().in_lobby() {
@@ -4648,7 +4738,7 @@ impl MatchTracker {
             hud_alive: self.hud_alive,
             hud_killed: self.hud_killed,
             enemy_evidence: self.enemy_evidence(&teams, &events, &slot_map),
-            own_roster: self.own_roster(),
+            own_roster,
             monitor_paused,
             video: video_state,
             ocr_calls,
@@ -4837,11 +4927,12 @@ fn is_degraded_row(row: &ParsedRow) -> bool {
     false
 }
 
+pub(crate) fn same_spelling(a: &str, b: &str) -> bool {
+    strip_clan_prefix(a).eq_ignore_ascii_case(strip_clan_prefix(b)) && !conflicting_clans(a, b)
+}
+
 fn exact_roster_match<'a>(roster: &'a [String], name: &str) -> Option<&'a String> {
-    roster.iter().find(|nick| {
-        strip_clan_prefix(nick).eq_ignore_ascii_case(strip_clan_prefix(name))
-            && !conflicting_clans(nick, name)
-    })
+    roster.iter().find(|nick| same_spelling(nick, name))
 }
 
 fn implausible_badge(team: u8, team_size: usize) -> bool {
@@ -6458,6 +6549,33 @@ mod tests {
     }
 
     #[test]
+    fn similar_duo_slots_keep_personal_kills_and_enemy_count_after_restore() {
+        let mut t = MatchTracker::new(2);
+        t.set_detected_my_nick("NorthWolf");
+        for _ in 0..2 {
+            t.merge_detected_squad_slots(&[(2, "NorthWolf".into()), (3, "SouthWolf".into())]);
+        }
+        for (at, nick, team, victim) in [(1000, "NorthWolf", 17, "RedLeaf"), (5000, "SouthWolf", 14, "GoldenOak")] {
+            let kill = row(Some(37), Some(nick), team, victim, StatusKind::Kill, Some("M416"));
+            t.ingest_frame(std::slice::from_ref(&kill), at);
+            t.ingest_frame(&[kill], at + 250);
+        }
+        let mut restored = MatchTracker::new(2);
+        restored.restore_from_session(&SessionState::from_tracker(&t));
+        for at in [6000, 7250] {
+            restored.observe_hud(Some(3), None, at);
+        }
+        let snap = restored.snapshot(
+            "monitor", "live", "", false, None, 0, 0, "", "", HotkeyStatus::default(),
+            false, 0, 0, false, &[], 0, 0, &AppSettings::default(), 7500,
+        );
+        assert_eq!(snap.enemy_evidence.unwrap().cap, 1);
+        assert_eq!(snap.personal_event_ids, [snap.events[0].id]);
+        let record = crate::match_store::build_match_record(&restored, 7500, None);
+        assert_eq!((record.my_kills, record.squad_kills), (1, 2));
+    }
+
+    #[test]
     fn clearing_feed_restarts_cards_while_preserving_the_match() {
         let mut t = MatchTracker::new(2);
         let snapshot = |t: &MatchTracker| t.snapshot(
@@ -7193,6 +7311,8 @@ mod tests {
             schema_version: 1,
             match_id: Some("a1b2c3".into()),
             archive_key: None,
+            reset_from: None,
+            provisional: false,
             date: "2023-11-14".into(),
             started_at_unix: 1_700_000_000,
             pre_bind_started_unix: None,
@@ -7303,6 +7423,8 @@ mod tests {
             schema_version: 1,
             match_id: Some("a1b2c3".into()),
             archive_key: None,
+            reset_from: None,
+            provisional: false,
             date: "2026-12-10".into(),
             started_at_unix: 1_700_000_000,
             pre_bind_started_unix: None,
@@ -7356,6 +7478,8 @@ mod tests {
             schema_version: 1,
             match_id: Some("a1b2c3".into()),
             archive_key: None,
+            reset_from: None,
+            provisional: false,
             date: "2026-12-10".into(),
             started_at_unix: 1_700_000_000,
             pre_bind_started_unix: None,

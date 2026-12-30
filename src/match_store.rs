@@ -11,7 +11,7 @@ use windows::Win32::System::Time::SystemTimeToTzSpecificLocalTime;
 
 use crate::settings::AppSettings;
 use crate::tracker::{
-    is_cause_only_weapon, is_weak_name, name_quality, names_similar, normalize_nick_core, should_upgrade_name,
+    is_cause_only_weapon, is_weak_name, name_quality, names_similar, normalize_nick_core, same_spelling, should_upgrade_name,
     MatchEvent, MatchTracker, TeamCard,
 };
 
@@ -29,6 +29,10 @@ pub struct SessionState {
     pub match_id: Option<String>,
     #[serde(default)]
     pub archive_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_from: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub provisional: bool,
     pub date: String,
     pub started_at_unix: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,10 +359,13 @@ impl SessionState {
             schema_version: SCHEMA_VERSION,
             match_id: tracker.current_match_id.clone(),
             archive_key: tracker.archive_key.clone(),
+            reset_from: tracker.reset_from.clone(),
+            provisional: tracker.provisional,
             date: unix_to_local_ymd(started),
             started_at_unix: started,
             pre_bind_started_unix: tracker.pre_bind_started_unix,
-            updated_at_unix: now,
+            updated_at_unix: tracker.proposed_match.as_ref()
+                .and_then(|next| next.started_at_unix).unwrap_or(now).min(now),
             team_size: tracker.team_size,
             my_nick: tracker.primary_my_nick(),
             my_team_id: tracker.my_team_id,
@@ -401,8 +408,12 @@ pub fn load_session_state(base_dir: &Path) -> Option<SessionState> {
     serde_json::from_str::<SessionState>(clean).ok()
 }
 
-pub fn clear_session_state(base_dir: &Path) {
-    let _ = fs::remove_file(base_dir.join("session_state.json"));
+pub fn clear_session_state(base_dir: &Path) -> Result<(), String> {
+    match fs::remove_file(base_dir.join("session_state.json")) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove session_state.json: {e}")),
+    }
 }
 
 fn is_windows_reserved_name(s: &str) -> bool {
@@ -494,7 +505,7 @@ struct Attribution {
 impl MatchRecord {
     fn attribution(&self, ev: &MatchEvent) -> Attribution {
         let (atk_is_me, vic_is_me) = self.my_nick.as_deref()
-            .map(|me| ev.matching_sides(me, self.my_team_id)).unwrap_or_default();
+            .map(|me| ev.personal_sides(me, self.my_team_id, &self.own_roster)).unwrap_or_default();
         let (a, v) = ev.squad_sides(&self.own_roster, self.my_team_id, self.team_size);
         let atk_is_squad = a || atk_is_me;
         let vic_is_squad = v || vic_is_me;
@@ -562,6 +573,8 @@ pub fn build_match_record(
         (infer_outcome(&teams, tracker.min_hud_alive, tracker.hud_alive), false)
     };
 
+    let end = tracker.proposed_match.as_ref()
+        .and_then(|next| next.started_at_unix).unwrap_or(now).min(now);
     let duration_secs = if tracker.use_absolute_ts {
         let logical_now_ms = tracker.video_end_ms(logical_now_ms);
         let end_ms = tracker
@@ -578,9 +591,9 @@ pub fn build_match_record(
         };
         end_ms.saturating_sub(origin_ms) / 1000
     } else if let (Some(first), Some(last)) = (tracker.events.first(), tracker.events.last()) {
-        (last.at_ms.saturating_sub(first.at_ms) / 1000).max(now.saturating_sub(started))
+        (last.at_ms.saturating_sub(first.at_ms) / 1000).max(end.saturating_sub(started))
     } else {
-        now.saturating_sub(started)
+        end.saturating_sub(started)
     };
 
     let mut record = MatchRecord {
@@ -1056,6 +1069,20 @@ fn merge_matching_event(older: &MatchEvent, newer: &MatchEvent, team_size: usize
 }
 
 pub fn merge_archive_records(older: &MatchRecord, newer: &MatchRecord) -> MatchRecord {
+    // A replacement identity supersedes the old personal nickname and its
+    // inferred team. Preserve independent HUD evidence for actual teammates.
+    let mut corrected;
+    let older = if older.my_nick.as_ref().zip(newer.my_nick.as_ref()).is_some_and(|(old, new)| {
+        !names_similar(old, new) && !newer.own_roster.iter().any(|n| same_spelling(n, old))
+    }) {
+        corrected = older.clone();
+        let old = corrected.my_nick.take().unwrap();
+        corrected.my_team_id = None;
+        corrected.own_roster.retain(|n| !same_spelling(n, &old));
+        &corrected
+    } else {
+        older
+    };
     // Pair older and newer events 1-to-1 (preserving multiplicity for simultaneous identical-key
     // events such as two Player#N deaths in the same frame): exact (at_ms, id) matches first,
     // then remaining identical event_key pairs.
@@ -1681,6 +1708,13 @@ impl ArchiveTarget {
     }
 
     pub fn delete(&self, dir: &Path, pending_dir: Option<&Path>) -> Result<(), String> {
+        self.delete_with_cleanup(dir, pending_dir, || Ok(()))
+    }
+
+    pub fn delete_with_cleanup(
+        &self, dir: &Path, pending_dir: Option<&Path>,
+        cleanup: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let selected = self.select(dir)?;
         let pending = match pending_dir {
             Some(dir) if !self.from_video => self.fragments(dir)?,
@@ -1690,6 +1724,7 @@ impl ArchiveTarget {
         for (path, _) in pending {
             remove_archive_file(&path)?;
         }
+        cleanup()?;
         remove_archive_file(&selected.primary)
     }
 }
@@ -1913,7 +1948,9 @@ pub fn analytics_with_names(
                 let is_self_mate = rec
                     .my_nick
                     .as_deref()
-                    .is_some_and(|me| names_similar(me, original));
+                    .is_some_and(|me| same_spelling(me, original)
+                        || (!rec.own_roster.iter().any(|n| same_spelling(n, me))
+                            && names_similar(me, original)));
                 if core.len() < 3 || is_self_mate {
                     continue;
                 }
@@ -1947,6 +1984,31 @@ pub fn analytics_with_names(
         }
 
         let match_key = format!("{}_{}", rec.date, rec.match_id);
+        // Each opponent in a match owns one distinct encounter entry. Across
+        // matches allow a unique spelling correction, independent of badge.
+        let mut assigned: HashMap<_, String> = HashMap::new();
+        let mut opponent_key = |map: &HashMap<String, EncAcc>, team: Option<u8>, raw: &str, name: &str| {
+            let identity = (team, crate::nicknames::bare(raw).to_ascii_lowercase());
+            if let Some(key) = assigned.get(&identity) {
+                return key.clone();
+            }
+            let spelling = crate::nicknames::bare(name).to_ascii_lowercase();
+            let key = if assigned.values().any(|key| key == &spelling) {
+                format!("{spelling}/{}", assigned.len())
+            } else if map.contains_key(&spelling) {
+                spelling
+            } else {
+                let mut options = map.iter().filter(|(_, acc)| {
+                    !acc.matches.contains(&match_key) && names_similar(&acc.display, name)
+                });
+                match (options.next(), options.next()) {
+                    (Some((key, _)), None) => key.clone(),
+                    _ => spelling,
+                }
+            };
+            assigned.insert(identity, key.clone());
+            key
+        };
         for (original, ev) in rec.events.iter().zip(&shown.events) {
             let Attribution { atk_is_me, vic_is_me, atk_is_squad, vic_is_squad, is_tk } =
                 rec.attribution(original);
@@ -2024,15 +2086,8 @@ pub fn analytics_with_names(
                             }
                         }
                     } else {
-                        let matched_key = if opponents_map.contains_key(&core) {
-                            core.clone()
-                        } else {
-                            opponents_map
-                                .iter()
-                                .find(|(_, acc)| names_similar(&acc.display, atk_name))
-                                .map(|(k, _)| k.clone())
-                                .unwrap_or_else(|| core.clone())
-                        };
+                        let matched_key = opponent_key(&opponents_map, original.attacker_team,
+                            original.attacker_name.as_deref().unwrap_or(atk_name), atk_name);
                         let acc = opponents_map.entry(matched_key).or_insert_with(|| EncAcc {
                             display: atk_name.clone(),
                             matches: HashSet::new(),
@@ -2090,15 +2145,8 @@ pub fn analytics_with_names(
                         }
                     }
                 } else {
-                    let matched_key = if opponents_map.contains_key(&vcore) {
-                        vcore.clone()
-                    } else {
-                        opponents_map
-                            .iter()
-                            .find(|(_, acc)| names_similar(&acc.display, &ev.victim_name))
-                            .map(|(k, _)| k.clone())
-                            .unwrap_or_else(|| vcore.clone())
-                    };
+                    let matched_key = opponent_key(&opponents_map, Some(original.victim_team),
+                        &original.victim_name, &ev.victim_name);
                     let acc = opponents_map.entry(matched_key).or_insert_with(|| EncAcc {
                         display: ev.victim_name.clone(),
                         matches: HashSet::new(),
