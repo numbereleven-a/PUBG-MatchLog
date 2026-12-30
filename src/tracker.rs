@@ -675,6 +675,7 @@ pub struct MatchTracker {
     pub team_size: usize,
     pub knock_timeout_secs: u64,
     pub use_absolute_ts: bool,
+    pub(crate) video_archive_path: Option<std::path::PathBuf>,
     pub current_match_id: Option<String>,
     /// Distinct archive key used when a match was manually reset while the same on-screen Match ID remained visible.
     pub archive_key: Option<String>,
@@ -724,6 +725,7 @@ impl MatchTracker {
             team_size: team_size.clamp(1, 4),
             knock_timeout_secs: 45,
             use_absolute_ts: false,
+            video_archive_path: None,
             team_colors: BTreeMap::new(),
             current_match_id: None,
             archive_key: None,
@@ -826,6 +828,7 @@ impl MatchTracker {
             captured.match_status = self.match_status.clone();
             captured.knock_timeout_secs = self.knock_timeout_secs;
             captured.use_absolute_ts = self.use_absolute_ts;
+            captured.video_archive_path = self.video_archive_path.take();
             captured.hud_killed = captured.hud_killed.or(self.hud_killed);
             captured.last_capture_ms = captured.last_capture_ms.max(self.last_capture_ms);
             if continuous && (captured_hud_alive.is_none() || captured_hud_alive == self_hud_alive) {
@@ -896,6 +899,7 @@ impl MatchTracker {
         self.events.clear();
         self.pending.clear();
         self.current_match_id = None;
+        self.video_archive_path = None;
         self.archive_key = None;
         self.pre_bind_started_unix = None;
         self.match_status = "none".to_string();
@@ -1544,6 +1548,15 @@ impl MatchTracker {
 
     pub fn set_capture_clock(&mut self, now_ms: u64) {
         self.last_capture_ms = now_ms;
+    }
+
+    pub fn video_end_ms(&self, now_ms: u64) -> u64 {
+        // While the confirmation is open, playback advances on the proposed match.
+        if self.proposed_match.is_some() {
+            self.last_capture_ms
+        } else {
+            now_ms
+        }
     }
 
     fn has_boundary_hint(&self) -> bool {

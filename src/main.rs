@@ -57,12 +57,12 @@ use crate::debug_log::DebugLogger;
 use crate::hotkeys::{HotkeyAction, HotkeyBindings, HotkeyManager, HotkeyStatus};
 use crate::icons::{resolve_assets_dir, IconBank};
 use crate::match_store::{
-    analytics_with_names, build_match_record, clear_session_state, delete_match_record,
-    delete_match_record_matching, find_archived_match_near, is_same_match_record,
+    analytics_with_names, build_match_record, clear_session_state, find_archived_match_near,
+    is_same_match_record, ArchiveTarget,
     load_archive_backups, load_match_detail, load_session_state, matches_resumable_base_id,
     merge_archive_records, now_unix_secs, records_same_match, resolve_archive_dir,
     save_archive_backups, save_existing_match_record, save_match_record, save_recovery_state,
-    save_session_state, set_match_outcome, temp_manual_archive_paths,
+    save_session_state, temp_manual_archive_paths,
     unique_post_reset_archive_key, unique_same_day_archive_key, unix_to_local_hhmmss,
     unix_to_local_ymd, AnalyticsReport, MatchRecord,
 };
@@ -174,20 +174,15 @@ enum WorkerCmd {
         period_days: u32,
         team_size_filter: usize,
     },
-    GetMatchDetail {
-        date: String,
-        match_id: String,
-    },
+    GetMatchDetail(ArchiveTarget),
     SetMatchOutcome {
-        date: String,
-        match_id: String,
+        target: ArchiveTarget,
         outcome: String,
         period_days: u32,
         team_size_filter: usize,
     },
     DeleteMatchRecord {
-        date: String,
-        match_id: String,
+        target: ArchiveTarget,
         period_days: u32,
         team_size_filter: usize,
     },
@@ -228,7 +223,7 @@ struct IpcCommand {
     url: Option<String>,
     period_days: Option<u32>,
     team_size_filter: Option<usize>,
-    date: Option<String>,
+    archive_target: Option<ArchiveTarget>,
     match_id: Option<String>,
     outcome: Option<String>,
     recording: Option<bool>,
@@ -1326,18 +1321,14 @@ fn run_gui() -> Result<(), String> {
                             });
                         }
                         "get_match_detail" => {
-                            if let (Some(date), Some(match_id)) = (msg.date, msg.match_id) {
-                                let _ =
-                                    cmd_tx.send(WorkerCmd::GetMatchDetail { date, match_id });
+                            if let Some(target) = msg.archive_target {
+                                let _ = cmd_tx.send(WorkerCmd::GetMatchDetail(target));
                             }
                         }
                         "set_match_outcome" => {
-                            if let (Some(date), Some(match_id), Some(outcome)) =
-                                (msg.date, msg.match_id, msg.outcome)
-                            {
+                            if let (Some(target), Some(outcome)) = (msg.archive_target, msg.outcome) {
                                 let _ = cmd_tx.send(WorkerCmd::SetMatchOutcome {
-                                    date,
-                                    match_id,
+                                    target,
                                     outcome,
                                     period_days: msg.period_days.unwrap_or(0),
                                     team_size_filter: msg.team_size_filter.unwrap_or(0),
@@ -1345,10 +1336,9 @@ fn run_gui() -> Result<(), String> {
                             }
                         }
                         "delete_match_record" => {
-                            if let (Some(date), Some(match_id)) = (msg.date, msg.match_id) {
+                            if let Some(target) = msg.archive_target {
                                 let _ = cmd_tx.send(WorkerCmd::DeleteMatchRecord {
-                                    date,
-                                    match_id,
+                                    target,
                                     period_days: msg.period_days.unwrap_or(0),
                                     team_size_filter: msg.team_size_filter.unwrap_or(0),
                                 });
@@ -1689,12 +1679,11 @@ fn flush_archive_backups(
     }
     let fallback_dir = base_dir.join("pending_matches");
     if fallback_dir.is_dir() {
-        for record in crate::match_store::load_archive_files(&fallback_dir) {
-            let date = record.date.clone();
-            let id = record.match_id.clone();
+        for record in crate::match_store::load_all_matches(&fallback_dir) {
+            let target = record.target();
             backups.insert(record);
             if let Err(e) = save_archive_backups(base_dir, &backups.records)
-                .and_then(|_| delete_match_record(&fallback_dir, &date, &id))
+                .and_then(|_| target.delete(&fallback_dir, None))
             {
                 logger.line(&format!("ARCHIVE_QUEUE_ERR {e}"));
                 return;
@@ -1990,7 +1979,6 @@ fn finish_video_lobby_match(
     logger: &mut DebugLogger,
 ) -> Result<Option<PathBuf>, String> {
     let saved = if settings.archive_matches_enabled && !tracker.events.is_empty() {
-        tracker.started_at_unix.get_or_insert_with(now_unix_secs);
         let path = save_match_record(archive_dir, tracker, video_clock_ms)?;
         logger.line(&format!(
             "VIDEO_MATCH_ARCHIVED_LOBBY file={}",
@@ -2006,86 +1994,23 @@ fn finish_video_lobby_match(
     Ok(saved)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DeletedArchiveTarget {
-    date: String,
-    match_id: String,
-    from_video: Option<bool>,
-    started_at_unix: Option<u64>,
-}
-
 fn delete_archived_match_everywhere(
     base_dir: &Path,
     archive_dir: &Path,
     unsaved_archive_backups: &mut ArchiveBackups,
     pending_session: &mut Option<crate::match_store::SessionState>,
     live_tracker: &MatchTracker,
-    date: &str,
-    match_id: &str,
-) -> Result<DeletedArchiveTarget, String> {
+    target: &ArchiveTarget,
+) -> Result<(), String> {
+    if target.from_video {
+        // Video reviews never own live recovery data, even with an identical watermark.
+        return target.delete(archive_dir, None);
+    }
     unsaved_archive_backups.load(base_dir)?;
-    let primary_rec = load_match_detail(archive_dir, date, match_id)
-        .or_else(|| {
-            unsaved_archive_backups
-                .records
-                .iter()
-                .find(|r| r.date == date && r.match_id == match_id)
-                .cloned()
-        })
-        .or_else(|| load_match_detail(&base_dir.join("pending_matches"), date, match_id));
-    let target_from_video = primary_rec.as_ref().map(|r| r.from_video);
-    let target_started = primary_rec
-        .as_ref()
-        .map(|r| r.started_at_unix)
-        .filter(|&s| s > 0)
-        .or_else(|| {
-            unsaved_archive_backups
-                .records
-                .iter()
-                .find(|r| {
-                    r.date == date
-                        && r.match_id == match_id
-                        && target_from_video.is_none_or(|fv| r.from_video == fv)
-                        && r.started_at_unix > 0
-                })
-                .map(|r| r.started_at_unix)
-        })
-        .or_else(|| {
-            load_match_detail(&base_dir.join("pending_matches"), date, match_id)
-                .filter(|r| target_from_video.is_none_or(|fv| r.from_video == fv))
-                .map(|r| r.started_at_unix)
-                .filter(|&s| s > 0)
-        });
+    target.delete(archive_dir, Some(&base_dir.join("pending_matches")))?;
 
-    delete_match_record_matching(
-        &base_dir.join("pending_matches"),
-        date,
-        match_id,
-        target_started,
-        target_from_video,
-    )?;
-    delete_match_record_matching(
-        archive_dir,
-        date,
-        match_id,
-        target_started,
-        target_from_video,
-    )?;
-
-    let ref_started = target_started.unwrap_or(0);
-    let remaining: Vec<_> = unsaved_archive_backups
-        .records
-        .iter()
-        .filter(|rec| {
-            let matches = rec.match_id == match_id
-                && target_from_video.is_none_or(|fv| rec.from_video == fv)
-                && if rec.from_video || target_from_video == Some(true) {
-                    rec.date == date && target_started.is_none_or(|s| rec.started_at_unix == s)
-                } else {
-                    records_same_match(date, ref_started, &rec.date, rec.started_at_unix, match_id)
-                };
-            !matches
-        })
+    let remaining: Vec<_> = unsaved_archive_backups.records.iter()
+        .filter(|rec| !target.matches(rec))
         .cloned()
         .collect();
     if remaining.len() != unsaved_archive_backups.records.len() {
@@ -2094,12 +2019,12 @@ fn delete_archived_match_everywhere(
         unsaved_archive_backups.memory_only = false;
     }
 
-    if target_from_video != Some(true)
-        && pending_session.as_ref().is_some_and(|s| {
-            s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(match_id)
-                && records_same_match(date, ref_started, &s.date, s.started_at_unix, match_id)
-        })
-    {
+    if pending_session.as_ref().is_some_and(|s| {
+        s.archive_key.as_deref().or(s.match_id.as_deref()) == Some(target.match_id.as_str())
+            && records_same_match(
+                &target.date, target.started_at_unix, &s.date, s.started_at_unix, &target.match_id,
+            )
+    }) {
         if live_tracker.events.is_empty() {
             clear_session_state(base_dir);
         } else {
@@ -2107,57 +2032,25 @@ fn delete_archived_match_everywhere(
         }
         *pending_session = None;
     }
-    Ok(DeletedArchiveTarget {
-        date: date.to_string(),
-        match_id: match_id.to_string(),
-        from_video: target_from_video,
-        started_at_unix: target_started,
-    })
+    Ok(())
 }
 
-fn live_tracker_matches_deleted(tracker: &MatchTracker, target: &DeletedArchiveTarget) -> bool {
-    if tracker.events.is_empty() {
+fn live_tracker_matches_deleted(tracker: &MatchTracker, target: &ArchiveTarget) -> bool {
+    if target.from_video || tracker.use_absolute_ts || tracker.events.is_empty() {
         return false;
-    }
-    if let Some(fv) = target.from_video {
-        if fv != tracker.use_absolute_ts {
-            return false;
-        }
     }
     let Some(started) = tracker.started_at_unix else {
         return false;
     };
-    let tracker_date = unix_to_local_ymd(started);
     let current_id = tracker
         .effective_archive_id()
-        .unwrap_or_else(|| format!("manual_{}", crate::match_store::unix_to_local_hhmmss(started)));
+        .unwrap_or_else(|| format!("manual_{}", unix_to_local_hhmmss(started)));
     let same_key = current_id == target.match_id
-        || (!tracker.use_absolute_ts
-            && tracker.archive_key.is_none()
+        || (tracker.archive_key.is_none()
             && matches_resumable_base_id(&target.match_id, &current_id)
-            && target.started_at_unix.is_some_and(|s| s == started));
-    if !same_key {
-        return false;
-    }
-    if tracker.use_absolute_ts {
-        tracker_date == target.date && target.started_at_unix.is_none_or(|s| s == started)
-    } else if let Some(ds) = target.started_at_unix.filter(|&s| s > 0) {
-        records_same_match(&tracker_date, started, &target.date, ds, &current_id)
-    } else {
-        tracker_date == target.date
-    }
-}
-
-#[cfg(test)]
-fn live_tracker_matches_archive(tracker: &MatchTracker, date: &str, match_id: &str) -> bool {
-    live_tracker_matches_deleted(
-        tracker,
-        &DeletedArchiveTarget {
-            date: date.to_string(),
-            match_id: match_id.to_string(),
-            from_video: None,
-            started_at_unix: None,
-        },
+            && target.started_at_unix == started);
+    same_key && records_same_match(
+        &unix_to_local_ymd(started), started, &target.date, target.started_at_unix, &current_id,
     )
 }
 
@@ -2344,13 +2237,14 @@ fn handle_match_watermark(
                 "MATCH_BOUND id={id} ver={} nick={:?}",
                 wm.game_version, wm.player_nick
             ));
-            // Migrate any pre-bind temporary `manual_*` JSON immediately to `<id>.json`
-            if is_live_mode
-                && settings.archive_matches_enabled
+            // Migrate only the pre-bind file owned by the active capture.
+            if settings.archive_matches_enabled
                 && !tracker.events.is_empty()
-                && temp_manual_archive_paths(archive_dir, tracker)
-                    .iter()
-                    .any(|p| p.is_file())
+                && if is_live_mode {
+                    !temp_manual_archive_paths(archive_dir, tracker).is_empty()
+                } else {
+                    tracker.video_archive_path.is_some()
+                }
             {
                 match save_match_record(archive_dir, tracker, logical_now_ms) {
                     Ok(saved) => {
@@ -2404,11 +2298,14 @@ fn handle_match_watermark(
                 if proposed_id == next {
                     break;
                 }
-                let (_, toast) = apply_switch_to_new_match(
+                let (switched, toast) = apply_switch_to_new_match(
                     tracker, parser, settings, base_dir, archive_dir, pending_session,
                     manually_reset_match_id, unsaved_archive_backups, is_live_mode,
                     logical_now_ms, &prev_id, &proposed_id, None, logger,
                 );
+                if !switched {
+                    return (true, toast);
+                }
                 switch_toast = toast.or(switch_toast);
                 prev_id = proposed_id;
             }
@@ -2428,7 +2325,7 @@ fn handle_match_watermark(
                 wm.player_nick,
                 logger,
             );
-            (switched, t2.or(switch_toast))
+            (switched || tracker.proposed_match.is_some(), t2.or(switch_toast))
         }
     }
 }
@@ -2478,9 +2375,17 @@ fn apply_switch_to_new_match(
                 }
             }
         }
-    }
-    if is_live_mode {
         *manually_reset_match_id = None;
+    } else if settings.archive_matches_enabled && !tracker.events.is_empty() {
+        if let Err(e) = save_match_record(archive_dir, tracker, logical_now_ms) {
+            // Keep the old review available to retry. New frames belong to the candidate.
+            if tracker.proposed_match.is_none() {
+                tracker.proposed_match = Some(Box::new(tracker.new_match(next.to_string(), nick)));
+                parser.clear_cache();
+            }
+            logger.line(&format!("VIDEO_ARCHIVE_SAVE_ERR prev={prev} err={e}"));
+            return (false, Some(ToastNotice::error("archive_error", e)));
+        }
     }
     parser.clear_cache();
     if let Some(candidate) = tracker.proposed_match.take() {
@@ -2643,7 +2548,7 @@ fn flush_worker_state_on_shutdown(
     settings: &AppSettings,
     base_dir: &Path,
     archive_dir: &Path,
-    tracker: &MatchTracker,
+    tracker: &mut MatchTracker,
     pending_session: Option<&crate::match_store::SessionState>,
     unsaved_archive_backups: &mut ArchiveBackups,
     logger: &mut DebugLogger,
@@ -3072,7 +2977,7 @@ fn worker_loop(
                         &settings,
                         &base_dir,
                         &archive_dir,
-                        live_tracker.as_ref().unwrap_or(&tracker),
+                        live_tracker.as_mut().unwrap_or(&mut tracker),
                         pending_session.as_ref(),
                         &mut unsaved_archive_backups,
                         &mut logger,
@@ -3190,7 +3095,7 @@ fn worker_loop(
                         }
                         let mut archive_failed = false;
                         if settings.archive_matches_enabled && !tracker.events.is_empty() {
-                            match save_match_record(&archive_dir, &tracker, now_unix_ms()) {
+                            match save_match_record(&archive_dir, &mut tracker, now_unix_ms()) {
                                 Ok(saved) => {
                                     logger.line(&format!(
                                         "MATCH_ARCHIVED_BEFORE_RESET file={}",
@@ -3412,15 +3317,12 @@ fn worker_loop(
                     if tracker.events.is_empty() {
                         let _ = proxy.send_event(UserEvent::Toast(ToastNotice::warn("match_empty")));
                     } else {
-                        if mode == "video" {
-                            tracker.started_at_unix.get_or_insert_with(now_unix_secs);
-                        }
                         let ts = if mode == "video" {
                             video_clock_ms
                         } else {
                             now_unix_ms()
                         };
-                        match save_match_record(&archive_dir, &tracker, ts) {
+                        match save_match_record(&archive_dir, &mut tracker, ts) {
                             Ok(p) => {
                                 if mode != "video" {
                                     sync_saved_archive_key(&mut tracker, &p);
@@ -3455,7 +3357,7 @@ fn worker_loop(
                         && archive_dirty
                         && !tracker.events.is_empty()
                     {
-                        match save_match_record(&archive_dir, &tracker, now_unix_ms()) {
+                        match save_match_record(&archive_dir, &mut tracker, now_unix_ms()) {
                             Ok(saved) => {
                                 sync_saved_archive_key(&mut tracker, &saved);
                                 archive_dirty = false;
@@ -3474,8 +3376,8 @@ fn worker_loop(
                         spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
                     }
                 }
-                WorkerCmd::GetMatchDetail { date, match_id } => {
-                    let mut rec = load_match_detail(&archive_dir, &date, &match_id);
+                WorkerCmd::GetMatchDetail(target) => {
+                    let mut rec = target.detail(&archive_dir).ok();
                     if let Some(record) = &mut rec {
                         lists.apply_with_my_nick(
                             &mut record.teams,
@@ -3488,14 +3390,13 @@ fn worker_loop(
                     let _ = proxy.send_event(UserEvent::MatchDetail(Box::new(rec)));
                 }
                 WorkerCmd::SetMatchOutcome {
-                    date,
-                    match_id,
+                    target,
                     outcome,
                     period_days,
                     team_size_filter,
                 } => {
-                    if let Err(e) = set_match_outcome(&archive_dir, &date, &match_id, &outcome) {
-                        logger.line(&format!("SET_OUTCOME_ERR id={match_id} err={e}"));
+                    if let Err(e) = target.set_outcome(&archive_dir, &outcome) {
+                        logger.line(&format!("SET_OUTCOME_ERR id={} err={e}", target.match_id));
                         let _ = proxy.send_event(UserEvent::Toast(ToastNotice::error(
                             "archive_error",
                             e,
@@ -3506,19 +3407,19 @@ fn worker_loop(
                     }
                 }
                 WorkerCmd::DeleteMatchRecord {
-                    date,
-                    match_id,
+                    target,
                     period_days,
                     team_size_filter,
                 } => {
+                    let match_id = &target.match_id;
+                    let live = live_tracker.as_mut().unwrap_or(&mut tracker);
                     let result = delete_archived_match_everywhere(
                         &base_dir,
                         &archive_dir,
                         &mut unsaved_archive_backups,
                         &mut pending_session,
-                        live_tracker.as_ref().unwrap_or(&tracker),
-                        &date,
-                        &match_id,
+                        live,
+                        &target,
                     );
                     match result {
                         Err(e) => {
@@ -3526,9 +3427,7 @@ fn worker_loop(
                             let _ = proxy
                                 .send_event(UserEvent::Toast(ToastNotice::error("archive_error", e)));
                         }
-                        Ok(deleted) => {
-                            let live = live_tracker.as_mut().unwrap_or(&mut tracker);
-                            if live_tracker_matches_deleted(live, &deleted) {
+                        Ok(()) if live_tracker_matches_deleted(live, &target) => {
                             if let Some(next) = live.proposed_match.take() {
                                 manually_reset_match_id = None;
                                 *live = *next;
@@ -3580,7 +3479,7 @@ fn worker_loop(
                                 logger.line(&format!("MATCH_DELETED_ACTIVE_CLEARED id={match_id}"));
                             }
                         }
-                    }
+                        Ok(()) => {}
                     }
                     if !shutting_down {
                         spawn_analytics(&archive_dir, period_days, team_size_filter, &lists, &analytics_gen);
@@ -4375,7 +4274,7 @@ fn worker_loop(
             && !tracker.events.is_empty()
             && last_archive_save.elapsed() >= Duration::from_secs(15)
         {
-            match save_match_record(&archive_dir, &tracker, logical_now_ms) {
+            match save_match_record(&archive_dir, &mut tracker, logical_now_ms) {
                 Ok(saved) => {
                     sync_saved_archive_key(&mut tracker, &saved);
                     archive_dirty = false;
@@ -4492,7 +4391,7 @@ fn worker_loop(
                     &settings,
                     &base_dir,
                     &archive_dir,
-                    live_tracker.as_ref().unwrap_or(&tracker),
+                    live_tracker.as_mut().unwrap_or(&mut tracker),
                     pending_session.as_ref(),
                     &mut unsaved_archive_backups,
                     &mut logger,
@@ -4594,7 +4493,7 @@ mod tests {
         let r1 = make_row(1, "LocalHero", 5, "FirstVictim");
         tracker.ingest_frame(std::slice::from_ref(&r1), 3_000);
         tracker.ingest_frame(&[r1], 3_250);
-        let orig_path = save_match_record(&archive_dir, &tracker, 3_250).unwrap();
+        let orig_path = save_match_record(&archive_dir, &mut tracker, 3_250).unwrap();
 
         // Simulate user manual reset while c5f84c is still on screen
         manually_reset_match_id = tracker.current_match_id.clone();
@@ -4638,7 +4537,7 @@ mod tests {
         let r2 = make_row(1, "LocalHero", 9, "SecondVictim");
         tracker.ingest_frame(std::slice::from_ref(&r2), 7_000);
         tracker.ingest_frame(&[r2], 7_250);
-        let post_path = save_match_record(&archive_dir, &tracker, 7_250).unwrap();
+        let post_path = save_match_record(&archive_dir, &mut tracker, 7_250).unwrap();
 
         assert_ne!(orig_path, post_path);
         let orig_rec: MatchRecord =
@@ -4829,7 +4728,7 @@ mod tests {
 
         let mut logger = DebugLogger::new(&root, false, false);
         flush_worker_state_on_shutdown(
-            &settings, &root, &archive, &tracker, None, &mut ArchiveBackups::default(), &mut logger,
+            &settings, &root, &archive, &mut tracker, None, &mut ArchiveBackups::default(), &mut logger,
         );
         let first = load_archive_backups(&root).unwrap().pop().unwrap();
         assert_eq!(first.match_id, "aaa111");
@@ -4897,7 +4796,7 @@ mod tests {
             &settings,
             &root,
             &archive_dir,
-            &tracker,
+            &mut tracker,
             None,
             &mut unsaved_backup,
             &mut logger,
@@ -4910,7 +4809,7 @@ mod tests {
         unbound.ingest_frame(std::slice::from_ref(&r2), 3_000);
         unbound.ingest_frame(&[r2], 3_250);
         flush_worker_state_on_shutdown(
-            &settings, &root, &archive_dir, &unbound, Some(&sess), &mut unsaved_backup, &mut logger,
+            &settings, &root, &archive_dir, &mut unbound, Some(&sess), &mut unsaved_backup, &mut logger,
         );
         let preserved = load_session_state(&root).unwrap();
         assert_eq!(preserved.match_id, sess.match_id);
@@ -5165,11 +5064,11 @@ mod tests {
         assert_eq!(backups.records.len(), 1);
         assert_eq!(backups.records[0].duration_secs, 600);
 
-        // live_tracker_matches_archive detects both bound Match ID and manual_* fallback ID
-        let bound_date = unix_to_local_ymd(1_700_000_000);
-        assert!(live_tracker_matches_archive(&prev, &bound_date, "abc123"));
-        assert!(!live_tracker_matches_archive(&prev, &bound_date, "zzz999"));
-        assert!(!live_tracker_matches_archive(&empty_live, &bound_date, "abc123"));
+        let mut target = backups.records[0].target();
+        assert!(live_tracker_matches_deleted(&prev, &target));
+        assert!(!live_tracker_matches_deleted(&empty_live, &target));
+        target.match_id = "zzz999".into();
+        assert!(!live_tracker_matches_deleted(&prev, &target));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -5307,12 +5206,20 @@ mod tests {
 
         // Now open a VOD and bind VOD match ID "vod999" (is_live_mode = false)
         let mut vod_t = MatchTracker::new(2);
+        vod_t.use_absolute_ts = true;
+        let row = make_row(1, "SilverOak", 2, "BlueFinch");
+        for ts in [1_000, 1_250] {
+            vod_t.ingest_frame(std::slice::from_ref(&row), ts);
+        }
+        let unbound = save_match_record(&archive_dir, &mut vod_t, 2_000).unwrap();
+        let saved = crate::match_store::load_all_matches(&archive_dir).pop().unwrap();
+        saved.target().set_outcome(&archive_dir, "win").unwrap();
         let wm_vod = crate::parser::MatchWatermark {
             player_nick: Some("VodStreamer".into()),
             game_version: "39.1".into(),
             match_id: "vod999".into(),
         };
-        for ts in [0, 1000] {
+        for ts in [5_000, 10_000] {
             handle_match_watermark(
                 &mut vod_t,
                 &mut parser,
@@ -5338,7 +5245,68 @@ mod tests {
             Some("aaa111"),
             "VOD playback must preserve live manually_reset_match_id"
         );
+        finish_video_lobby_match(
+            &archive_dir, &settings, &mut vod_t, &mut parser, 12_000, &mut logger,
+        ).unwrap();
+        assert!(!unbound.exists());
+        let info = analytics_with_names(&archive_dir, 0, 0, &Default::default());
+        assert_eq!((info.total_matches, info.total_events, info.wins), (1, 1, 1));
+        assert_eq!(info.match_series[0].match_id, "vod999");
+        assert!(info.match_series[0].from_video);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn video_switch_archives_before_replacing_the_tracker_and_can_retry() {
+        let root = std::env::temp_dir().join(format!("matchlog_video_switch_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        for mode in ["auto", "manual"] {
+            let archive = root.join(mode);
+            let settings = AppSettings {
+                match_id_reset_mode: mode.into(), archive_matches_enabled: true, ..Default::default()
+            };
+            let mut parser = FrameParser::new();
+            let mut logger = DebugLogger::new(&root, false, false);
+            let mut tracker = MatchTracker::new(2);
+            tracker.current_match_id = Some("abc123".into());
+            tracker.use_absolute_ts = true;
+            let row = make_row(1, "SilverOak", 2, "BlueFinch");
+            for ts in [1_000, 1_250] {
+                tracker.ingest_frame(std::slice::from_ref(&row), ts);
+            }
+            if mode == "auto" {
+                fs::write(&archive, "blocked").unwrap();
+            }
+            for ts in [5_000, 10_000] {
+                tracker.set_capture_clock(ts);
+                handle_match_watermark(
+                    &mut tracker, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                    &mut ArchiveBackups::default(), false, ts, wm("xyz987"), &mut logger,
+                );
+            }
+            assert_eq!(tracker.proposed_id(), Some("xyz987"));
+            assert_eq!(tracker.events.len(), 1);
+            let second = make_row(4, "OliveLeaf", 3, "CoralFox");
+            for ts in [11_000, 11_250] {
+                tracker.capture_match_mut().ingest_frame(std::slice::from_ref(&second), ts);
+            }
+            if mode == "auto" {
+                fs::remove_file(&archive).unwrap();
+            }
+            let (switched, toast) = apply_switch_to_new_match(
+                &mut tracker, &mut parser, &settings, &root, &archive, &mut None, &mut None,
+                &mut ArchiveBackups::default(), false, 20_000, "abc123", "xyz987", None, &mut logger,
+            );
+            assert!(switched && toast.is_none());
+            assert_eq!(tracker.events[0].victim_name, "CoralFox");
+            let saved = crate::match_store::load_all_matches(&archive);
+            assert_eq!(saved.len(), 1);
+            assert!(saved[0].from_video);
+            assert_eq!(saved[0].match_id, "abc123");
+            assert_eq!(saved[0].events[0].victim_name, "BlueFinch");
+            assert_eq!(saved[0].duration_secs, 9);
+        }
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -5377,7 +5345,7 @@ mod tests {
         assert_eq!(live.current_match_id.as_deref(), Some("abc123"));
         assert_eq!(live.events.len(), 1);
         assert_eq!(live.events[0].victim_name, "NewPlayer");
-        let new_path = save_match_record(&archive, &live, now * 1000 + 2000).unwrap();
+        let new_path = save_match_record(&archive, &mut live, now * 1000 + 2000).unwrap();
         assert_ne!(old_path, new_path);
         assert_eq!(fs::read(old_path).unwrap(), old_bytes);
         assert_eq!(crate::match_store::load_all_matches(&archive).len(), 2);
@@ -5669,7 +5637,7 @@ mod tests {
                 &mut logger,
             );
         }
-        let saved_new = save_match_record(&archive_dir, &fresh_t, 5_000).unwrap();
+        let saved_new = save_match_record(&archive_dir, &mut fresh_t, 5_000).unwrap();
         let rec_new: MatchRecord =
             serde_json::from_str(&fs::read_to_string(&saved_new).unwrap()).unwrap();
         assert_eq!(rec_new.events.len(), 1);
@@ -5751,7 +5719,7 @@ mod tests {
             g1.current_match_id = Some("sam888".into());
             g1.started_at_unix = Some(day_base);
             g1.events.push(make_ev(1, 5_000, "Game1Victim"));
-            save_match_record(&archive_dir, &g1, 5_000).unwrap();
+            save_match_record(&archive_dir, &mut g1, 5_000).unwrap();
 
             let mut g2 = MatchTracker::new(2);
             g2.started_at_unix = Some(day_base + 8 * 3600);
@@ -5761,7 +5729,7 @@ mod tests {
             assert!(g2.archive_key.as_deref().is_some_and(|k| k.starts_with("sam888_d")));
             g2.current_match_id = Some("sam888".into());
             g2.events.push(make_ev(1, 5_000, "Game2Victim1"));
-            save_match_record(&archive_dir, &g2, 5_000).unwrap();
+            save_match_record(&archive_dir, &mut g2, 5_000).unwrap();
 
             let mut g2_rebind = MatchTracker::new(2);
             g2_rebind.started_at_unix = Some(day_base + 8 * 3600 + 120);
@@ -5772,7 +5740,7 @@ mod tests {
             assert_eq!(g2_rebind.current_match_id.as_deref(), Some("sam888"));
             assert_eq!(g2_rebind.archive_key, g2.archive_key);
             g2_rebind.events.push(make_ev(2, 15_000, "Game2Victim2"));
-            save_match_record(&archive_dir, &g2_rebind, 15_000).unwrap();
+            save_match_record(&archive_dir, &mut g2_rebind, 15_000).unwrap();
 
             let sam_matches: Vec<_> = crate::match_store::load_all_matches(&archive_dir)
                 .into_iter()
@@ -5818,8 +5786,7 @@ mod tests {
             &mut del_bk,
             &mut no_pend,
             &fresh_t,
-            "2026-12-27",
-            "xdel77",
+            &r_dm1.target(),
         )
         .unwrap();
         assert!(del_bk.records.is_empty(), "post-midnight backup must be purged too");
@@ -5975,7 +5942,7 @@ mod tests {
         let rv = make_row(1, "LocalHero", 5, "VodTarget");
         vod.ingest_frame(std::slice::from_ref(&rv), 1_000);
         vod.ingest_frame(&[rv], 1_250);
-        let vod_path = save_match_record(&del_arch, &vod, 5_000).unwrap();
+        let vod_path = save_match_record(&del_arch, &mut vod, 5_000).unwrap();
 
         let mut live = MatchTracker::new(2);
         live.current_match_id = Some("sam444".into());
@@ -5983,7 +5950,7 @@ mod tests {
         let rl = make_row(1, "LocalHero", 6, "LiveTarget");
         live.ingest_frame(std::slice::from_ref(&rl), 2_000);
         live.ingest_frame(&[rl], 2_250);
-        let live_path = save_match_record(&del_arch, &live, 6_000).unwrap();
+        let live_path = save_match_record(&del_arch, &mut live, 6_000).unwrap();
         sync_saved_archive_key(&mut live, &live_path);
         assert_ne!(vod_path, live_path);
         let live_key = live_path.file_stem().unwrap().to_string_lossy().to_string();
@@ -5992,18 +5959,35 @@ mod tests {
         let date_str = unix_to_local_ymd(now);
         let mut bk_del = ArchiveBackups::default();
         let mut no_pend = None;
-        let deleted_vid = delete_archived_match_everywhere(
-            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &date_str, "sam444",
+        let deleted_vid = load_match_detail(&del_arch, &date_str, "sam444").unwrap().target();
+        // A locked or stale video row must never select the live recovery file instead.
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut pending = build_match_record(&live, 6_000, None);
+        pending.match_id = "sam444".into();
+        let backup = save_existing_match_record(&root.join("pending_matches"), &pending).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&vod_path).unwrap();
+        assert!(delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_vid,
+        ).is_err());
+        drop(lock);
+        assert!(backup.is_file());
+        delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_vid,
         )
         .unwrap();
         assert!(!vod_path.exists());
+        assert!(delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_vid,
+        ).is_err());
+        assert!(backup.is_file());
         assert!(live_path.is_file());
         assert!(
             !live_tracker_matches_deleted(&live, &deleted_vid),
             "deleting video must NOT reset live monitor tracker"
         );
-        let deleted_live = delete_archived_match_everywhere(
-            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &date_str, &live_key,
+        let deleted_live = load_match_detail(&del_arch, &date_str, &live_key).unwrap().target();
+        delete_archived_match_everywhere(
+            &root, &del_arch, &mut bk_del, &mut no_pend, &live, &deleted_live,
         )
         .unwrap();
         assert!(

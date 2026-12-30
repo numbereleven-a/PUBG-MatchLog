@@ -1129,6 +1129,8 @@ impl VideoCapturer {
         cmd.args([
             "-nostdin",
             "-hide_banner",
+            // A damaged input can otherwise end on a whole RGB frame with exit code 0.
+            "-xerror",
             "-loglevel",
             "error",
             "-protocol_whitelist",

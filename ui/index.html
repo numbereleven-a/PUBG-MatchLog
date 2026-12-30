@@ -3484,7 +3484,7 @@
     function isNewerRelease(tag, current) {
       const parse = version => /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version)?.slice(1).map(Number);
       const latest = parse(tag), installed = parse(current);
-      if (!latest || !installed) return false;
+      if (!latest || !installed) return null;
       const different = latest.findIndex((part, i) => part !== installed[i]);
       return different >= 0 && latest[different] > installed[different];
     }
@@ -3579,18 +3579,14 @@
           renderUpdateNotice();
           return;
         }
-        if (!release.draft && !release.prerelease && typeof release.tag_name === 'string') {
-          if (isNewerRelease(release.tag_name, snap.version)) {
-            availableUpdate = 'v' + release.tag_name.replace(/^v/, '');
-            updateState = 'available';
-            renderUpdateNotice();
-            showToast(tr('updatesAvailable') + ' ' + availableUpdate, 'ok');
-          } else {
-            availableUpdate = '';
-            updateState = 'latest';
-            renderUpdateNotice();
-            if (manual) showToast(tr('updatesLatest'), 'ok');
-          }
+        const newer = !release.draft && !release.prerelease && typeof release.tag_name === 'string'
+          ? isNewerRelease(release.tag_name, snap.version) : null;
+        if (newer === null) throw new Error('Invalid release version');
+        if (newer) {
+          availableUpdate = 'v' + release.tag_name.replace(/^v/, '');
+          updateState = 'available';
+          renderUpdateNotice();
+          showToast(tr('updatesAvailable') + ' ' + availableUpdate, 'ok');
         } else {
           availableUpdate = '';
           updateState = 'latest';
@@ -4780,21 +4776,19 @@
     }
 
     function nextOutcome(cur) { return cur === 'win' ? 'loss' : (cur === 'loss' ? 'unknown' : 'win'); }
-    function toggleMatchOutcome(date, matchId, cur) {
+    function toggleMatchOutcome(archiveTarget, cur) {
       sendIpc({
         cmd: 'set_match_outcome',
-        date,
-        match_id: matchId,
+        archive_target: archiveTarget,
         outcome: nextOutcome(cur),
         period_days: ui.anPeriod,
         team_size_filter: ui.anMode
       });
     }
-    function deleteMatch(date, matchId) {
+    function deleteMatch(archiveTarget) {
       sendIpc({
         cmd: 'delete_match_record',
-        date,
-        match_id: matchId,
+        archive_target: archiveTarget,
         period_days: ui.anPeriod,
         team_size_filter: ui.anMode
       });
@@ -4814,18 +4808,19 @@
         const modeTxt = m.team_size === 1 ? 'Solo' : m.team_size >= 3 ? 'Squad' : 'Duo';
         const aliveTxt = m.min_hud_alive ? `#${m.min_hud_alive}` : '—';
         return `
-          <tr>
+          <tr data-date="${esc(m.date)}" data-match-id="${esc(m.match_id)}"
+              data-started="${m.started_at_unix}" data-video="${m.from_video}">
             <td>${esc(m.date)}</td>
             <td style="font-family:Consolas,monospace;color:var(--cyan);">${esc(m.match_id)}</td>
             <td>${modeTxt}</td>
-            <td><span class="out-badge ${oCls}" data-action="toggle-outcome" data-date="${esc(m.date)}" data-match-id="${esc(m.match_id)}" data-outcome="${esc(m.outcome)}">${oTxt}</span></td>
+            <td><span class="out-badge ${oCls}" data-action="toggle-outcome" data-outcome="${esc(m.outcome)}">${oTxt}</span></td>
             <td>${aliveTxt}</td>
             <td><strong>${m.my_kills}K</strong> / ${m.my_deaths}D / ${m.my_knocks}Kn</td>
             <td>${m.squad_kills}K</td>
             <td>${formatSecs(m.duration_secs)}</td>
             <td>
-              <button class="btn btn-sm" type="button" data-action="detail" data-date="${esc(m.date)}" data-match-id="${esc(m.match_id)}">🔍</button>
-              <button class="btn btn-sm btn-danger" type="button" data-action="delete" data-date="${esc(m.date)}" data-match-id="${esc(m.match_id)}">✕</button>
+              <button class="btn btn-sm" type="button" data-action="detail">🔍</button>
+              <button class="btn btn-sm btn-danger" type="button" data-action="delete">✕</button>
             </td>
           </tr>
         `;
@@ -4868,20 +4863,22 @@
           return;
         }
         const action = target.dataset.action;
-        const date = target.dataset.date || '';
-        const matchId = target.dataset.matchId || '';
-        if (!date || !matchId) return;
+        const row = target.closest('tr').dataset;
+        const archiveTarget = {
+          date: row.date, match_id: row.matchId,
+          started_at_unix: Number(row.started), from_video: row.video === 'true'
+        };
         if (action === 'toggle-outcome') {
           clearPendingDelete();
-          toggleMatchOutcome(date, matchId, target.dataset.outcome || 'unknown');
+          toggleMatchOutcome(archiveTarget, target.dataset.outcome || 'unknown');
         } else if (action === 'detail') {
           clearPendingDelete();
-          sendIpc({ cmd: 'get_match_detail', date, match_id: matchId });
+          sendIpc({ cmd: 'get_match_detail', archive_target: archiveTarget });
         } else if (action === 'delete') {
-          const key = `${date}|${matchId}`;
+          const key = JSON.stringify(archiveTarget);
           if (ui.pendingDeleteKey === key) {
             clearPendingDelete();
-            deleteMatch(date, matchId);
+            deleteMatch(archiveTarget);
           } else {
             clearPendingDelete();
             ui.pendingDeleteKey = key;
